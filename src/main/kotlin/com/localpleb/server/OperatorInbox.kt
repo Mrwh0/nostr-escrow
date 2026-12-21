@@ -1,0 +1,737 @@
+package com.localpleb.server
+
+import com.localpleb.shared.crypto.secp.PrivateKey
+import com.localpleb.shared.escrow.EscrowAction
+import com.localpleb.shared.escrow.EscrowCommand
+import com.localpleb.shared.escrow.EscrowPhase
+import com.localpleb.shared.escrow.EscrowState
+import com.localpleb.shared.escrow.OrderRequest
+import com.localpleb.shared.escrow.OrderUpdate
+import com.localpleb.shared.escrow.PayoutNotice
+import com.localpleb.shared.escrow.RegtestEscrow
+import com.localpleb.shared.escrow.RegtestReceipt
+import com.localpleb.shared.escrow.ReleaseProposal
+import com.localpleb.shared.escrow.Resolution
+import com.localpleb.shared.escrow.SignedRelease
+import com.localpleb.shared.escrow.SigningPacket
+import com.localpleb.shared.escrow.SigningValidation
+import com.localpleb.shared.escrow.initialOffer
+import com.localpleb.shared.escrow.initialValidation
+import com.localpleb.shared.escrow.proposalMessage
+import com.localpleb.shared.escrow.readPacket
+import com.localpleb.shared.escrow.releaseProposal
+import com.localpleb.shared.escrow.resolveDispute
+import com.localpleb.shared.nostr.EventFactory
+import com.localpleb.shared.nostr.models.NostrEnvelope
+import com.localpleb.shared.nostr.nip17.handleKind1059EventFull
+import com.localpleb.shared.nostr.nip17.wrapMessage
+import com.localpleb.shared.nostr.verify
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.put
+import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+
+private const val MAX_ORDERS = 32
+private const val MAX_EVENTS = 1500
+private val keyPattern = Regex("[0-9a-f]{64}")
+private val helpJson = Json { prettyPrint = true }
+
+internal fun OrderRequest.contract() = agentEscrow ?: fixtureContract(rumor.id)
+
+@Serializable
+private data class Payout(
+    val wrapId: String,
+    val coin: RegtestReceipt,
+    val proof: SigningValidation?,
+    val notice: PayoutNotice? = null,
+    val decisionWrap: String? = null
+)
+
+@Serializable
+private data class Record(
+    val request: String,
+    val revision: Long,
+    val outpoint: String?,
+    val action: EscrowPhase? = null,
+    val actor: String? = null,
+    val unconfirmed: Boolean = false,
+    val nonceWrap: String? = null,
+    val validation: SigningValidation? = null,
+    val firstConfirmedRevision: Long? = null,
+    val payout: Payout? = null,
+    val evidence: List<String> = emptyList(),
+    val decisions: List<String> = emptyList()
+) {
+    val phase get() = action ?: when {
+        unconfirmed -> EscrowPhase.UNCONFIRMED
+        outpoint != null -> EscrowPhase.FUNDED
+        revision == 1L -> EscrowPhase.AWAITING_FUNDING
+        else -> EscrowPhase.OUTPUT_MISSING
+    }
+
+    val refundPending get() = phase == EscrowPhase.REFUND_REQUESTED && firstConfirmedRevision == revision - 1
+
+    fun observed(receipt: RegtestReceipt?): Record {
+        val output = receipt?.let { "${it.txid}:${it.index}" }
+        val pending = receipt?.confirmations == 0
+        return if (outpoint == output && pending == unconfirmed) this
+        else Record(request, revision + 1, output, unconfirmed = pending,
+            firstConfirmedRevision = firstConfirmedRevision ?: (revision + 1).takeIf { output != null && !pending })
+    }
+
+    fun advance(type: EscrowAction, author: String): Record {
+        val next = when (type) {
+            EscrowAction.FULFILLED -> EscrowPhase.FULFILLED
+            EscrowAction.RELEASE -> EscrowPhase.RELEASE_REQUESTED
+            EscrowAction.REFUND -> EscrowPhase.REFUND_REQUESTED
+            EscrowAction.DISPUTE -> EscrowPhase.DISPUTED
+            EscrowAction.STATUS -> return this
+        }
+        return copy(revision = revision + 1, action = next, actor = author, validation = null)
+    }
+}
+
+@Serializable
+private data class Snapshot(
+    val operator: String,
+    val events: List<NostrEnvelope> = emptyList(),
+    val orders: Map<String, Record> = emptyMap(),
+    val pending: Set<String> = emptySet(),
+    val processed: Set<String> = emptySet()
+)
+
+@Serializable
+private data class MailboxChange(
+    val events: List<NostrEnvelope>,
+    val orders: Map<String, Record>,
+    val queued: Set<String>,
+    val acknowledged: Set<String>,
+    val processed: Set<String>
+)
+
+private fun EncryptedOrders.recover(): Snapshot {
+    val checkpoint = Json.decodeFromString<Snapshot>(mailbox())
+    val events = checkpoint.events.toMutableList()
+    val orders = checkpoint.orders.toMutableMap()
+    val pending = checkpoint.pending.toMutableSet()
+    val processed = checkpoint.processed.toMutableSet()
+    replay { text ->
+        val change = Json.decodeFromString<MailboxChange>(text)
+        events.addAll(change.events)
+        orders.putAll(change.orders)
+        pending.addAll(change.queued)
+        pending.removeAll(change.acknowledged)
+        processed.addAll(change.processed)
+    }
+    return Snapshot(checkpoint.operator, events, orders, pending, processed)
+}
+
+/** Single-process regtest mailbox. Acknowledgment follows the atomic commit of all recipient copies. */
+internal class OperatorInbox(
+    private val key: PrivateKey,
+    private val file: Path,
+    private val network: Boolean = false,
+    private val localAgents: Boolean = false,
+    private val settlement: ((SignedRelease, RegtestReceipt) -> Int)? = null,
+    private val lookup: ((RegtestEscrow, Long) -> RegtestReceipt?)? = null,
+    private val encrypted: EncryptedOrders? = null
+) {
+    val operator = key.xOnlyPublicKey().value.toHexString()
+    val encryptedStorage get() = encrypted != null
+    private var state = when {
+        encrypted != null -> encrypted.recover()
+        Files.exists(file) -> Json.decodeFromString<Snapshot>(Files.readString(file))
+        else -> Snapshot(operator)
+    }
+    private val deliveries = MutableStateFlow(state.events)
+    private val byId = state.events.associateByTo(mutableMapOf()) { it.id }
+    val events = deliveries.asStateFlow()
+    private val orders = mutableMapOf<String, OrderRequest>()
+    @Volatile
+    var settlements: Map<String, RatedSettlement>? = null
+        private set
+
+    init {
+        require(state.operator == operator) { "Mailbox belongs to another operator" }
+        check(byId.size == state.events.size && byId.keys.containsAll(state.pending))
+        state.orders.forEach { (id, record) ->
+            val wrap = byId.getValue(record.request)
+            val order = OrderRequest.parse(requireNotNull(handleKind1059EventFull(wrap, key)), operator)
+            require(localAgents || !order.usesAgentKeys)
+            check(order.rumor.id == id)
+            orders[id] = order
+        }
+        encrypted?.verify(csvOrders())
+    }
+
+    @Synchronized
+    fun checkRecovery() {
+        if (!encryptedStorage) check(state.orders.size <= MAX_ORDERS && state.events.size <= MAX_EVENTS)
+        val ids = state.events.map { it.id }.toSet()
+        check(ids.size == state.events.size && ids.containsAll(state.pending))
+        for (event in state.events) {
+            check(event.kind == 1059 && event.verify())
+            check(keyPattern.matches(event.tags.single { it.firstOrNull() == "p" }[1]))
+        }
+        for (record in state.orders.values) {
+            val references = record.evidence + record.decisions +
+                listOfNotNull(record.nonceWrap, record.payout?.wrapId, record.payout?.decisionWrap)
+            check(ids.containsAll(references))
+            references.forEach { opened(it) }
+        }
+    }
+
+    @Synchronized
+    fun contains(id: String) = id in byId
+
+    // Gift wraps are deliberately backdated. Restore requests before dependent messages,
+    // then use authenticated rumor times rather than relay or outer-envelope order.
+    fun replayHistory(wraps: Collection<NostrEnvelope>) {
+        val messages = wraps.mapNotNull { wrap ->
+            if (contains(wrap.id)) return@mapNotNull null
+            val rumor = runCatching { handleKind1059EventFull(wrap, key) }.getOrNull() ?: return@mapNotNull null
+            val revision = when {
+                OrderRequest.isRequest(rumor) -> -1L
+                EscrowCommand.isCommand(rumor) -> runCatching { EscrowCommand.parse(rumor, operator).revision }
+                    .getOrDefault(Long.MAX_VALUE)
+                else -> SigningPacket.parse(rumor.content)?.revision ?: SignedRelease.parse(rumor.content)?.revision
+                    ?: Long.MAX_VALUE
+            }
+            Triple(revision, rumor.createdAt, wrap)
+        }.sortedWith(compareBy({ it.first }, { it.second }, { it.third.id }))
+        for ((_, _, wrap) in messages) {
+            try {
+                accept(wrap)
+            } catch (_: IllegalArgumentException) {
+                // Each command is independently authenticated and checked against the current revision.
+            }
+        }
+    }
+
+    @Synchronized
+    fun accept(wrap: NostrEnvelope) {
+        require(wrap.kind == 1059 && wrap.content.length <= 90_000 && wrap.verify())
+        val recipient = requireNotNull(wrap.tags.singleOrNull { it.firstOrNull() == "p" }?.getOrNull(1))
+        require(keyPattern.matches(recipient))
+        if (wrap.id in byId) return
+        val events = state.events + wrap.copy(relayUrl = null)
+        if (recipient != operator) {
+            require(!network)
+            commit(state.copy(events = events))
+            return
+        }
+        val rumor = requireNotNull(handleKind1059EventFull(wrap, key))
+        if (localAgents && settlement != null) {
+            SignedRelease.parse(rumor.content)?.let {
+                acceptRelease(it, rumor, events)
+                return
+            }
+        }
+        if (localAgents && SigningPacket.parse(rumor.content) != null) {
+            handleSigning(rumor, events)
+            return
+        }
+        if (!OrderRequest.isRequest(rumor) && rumor.content == "/help") {
+            answerHelp(rumor, events)
+            return
+        }
+        if (localAgents && EscrowCommand.isCommand(rumor)) {
+            handleCommand(rumor, events)
+            return
+        }
+        if (!OrderRequest.isRequest(rumor)) {
+            if (!network) commit(state.copy(events = events))
+            else if (localAgents) acceptEvidence(rumor, events)
+            return
+        }
+        if (rumor.id in state.orders) return
+        require(encryptedStorage || orders.size < MAX_ORDERS)
+        val order = OrderRequest.parse(rumor, operator)
+        require(localAgents || !order.usesAgentKeys)
+        if (order.precommitted) {
+            require(orders.values.none { it.keyReference == order.keyReference })
+        }
+        val initial = Record(wrap.id, 1, null)
+        val copies = replyCopies(order, initial, null)
+        commit(state.copy(events = events, orders = state.orders + (rumor.id to initial)).enqueue(copies), order)
+        orders[rumor.id] = order
+    }
+
+    private fun Snapshot.enqueue(copies: List<NostrEnvelope>): Snapshot {
+        val queued = if (network) pending + copies.map { it.id } else pending
+        return copy(events = events + copies, pending = queued)
+    }
+
+    private fun opened(id: String) = requireNotNull(
+        handleKind1059EventFull(byId.getValue(id), key)
+    )
+
+    private fun acceptEvidence(rumor: NostrEnvelope, events: List<NostrEnvelope>) {
+        val id = rumor.tags.singleOrNull { it.firstOrNull() == "e" }?.getOrNull(1) ?: return
+        val order = orders[id] ?: return
+        val current = state.orders.getValue(id)
+        if (current.phase != EscrowPhase.DISPUTED || !order.precommitted || !order.isEvidence(rumor)) return
+        if (current.evidence.any { opened(it).id == rumor.id }) return
+        require(current.evidence.count { opened(it).pubkey == rumor.pubkey } < MAX_EVIDENCE)
+        val next = current.copy(evidence = current.evidence + events.last().id)
+        commit(state.copy(events = events, orders = state.orders + (id to next)))
+    }
+
+    @Synchronized
+    fun caseHistory(id: String): String {
+        require(localAgents && settlement != null)
+        val order = orders.getValue(id)
+        val record = state.orders.getValue(id)
+        require(record.phase == EscrowPhase.DISPUTED || record.decisions.isNotEmpty())
+        return buildString {
+            appendLine("Revision ${record.revision}: ${record.phase}")
+            for (wrap in record.evidence) {
+                val message = opened(wrap)
+                require(order.isEvidence(message))
+                val role = if (message.pubkey == order.initiator) "Initiator" else "Counterparty"
+                appendLine("$role evidence ${message.id} at ${message.createdAt}")
+            }
+            for (wrap in record.decisions) {
+                val message = opened(wrap)
+                val decision = requireNotNull(order.readReply(message).resolution)
+                val outcome = if (decision.refund) "refund" else "payout"
+                appendLine("Decision $outcome ${message.id} at ${message.createdAt}")
+            }
+            record.payout?.notice?.let { appendLine("Settlement ${it.txid}: ${it.confirmations} confirmations") }
+        }.trimEnd()
+    }
+
+    @Synchronized
+    fun review(id: String, refund: Boolean): CaseReview {
+        require(localAgents && settlement != null)
+        val order = orders.getValue(id)
+        val stored = state.orders.getValue(id)
+        require(stored.phase == EscrowPhase.DISPUTED && order.precommitted && stored.decisions.isEmpty())
+        val coin = requireNotNull(requireNotNull(lookup)(order.contract(), order.order.sats))
+        require(stored.observed(coin) == stored && coin.confirmations > 0)
+        return CaseReview(order, stored.revision, coin, refund, requireNotNull(stored.actor),
+            stored.evidence.map { opened(it) })
+    }
+
+    @Synchronized
+    fun award(id: String, refund: Boolean, token: String, reason: String) {
+        val reviewed = review(id, refund)
+        require(token == reviewed.token && reviewed.evidence.isNotEmpty())
+        require(reason.isNotBlank() && reason.length <= 500 && reason.none { it.isISOControl() })
+        val order = reviewed.order
+        val decision = order.resolveDispute(reviewed.coin, refund, reason, token, key)
+        val next = state.orders.getValue(id).copy(revision = reviewed.revision + 1,
+            action = EscrowPhase.RESOLVED, actor = operator)
+        val copies = replyCopies(order, next, reviewed.coin, resolution = decision)
+        val saved = next.copy(decisions = listOf(copies.last().id))
+        commit(state.copy(orders = state.orders + (id to saved)).enqueue(copies))
+    }
+
+    private fun answerHelp(message: NostrEnvelope, events: List<NostrEnvelope>) {
+        val id = message.tags.singleOrNull { it.firstOrNull() == "e" }?.getOrNull(1) ?: return
+        val order = orders[id] ?: return
+        if (message.id in state.processed || message.pubkey !in order.members.take(2)) return
+        require(message.tags.filter { it.firstOrNull() == "p" }.map { it[1] }.sorted() == order.members.sorted())
+        require(order.matchesSubject(message))
+        require(listOf("localpleb-regtest-chat", "v1") in message.tags)
+        val record = state.orders.getValue(id)
+        val reply = order.helpReply(message.id, record.phase, localAgents)
+        val copies = order.members.map { wrapMessage(key, reply, it) }
+        commit(state.copy(events = events, processed = state.processed + message.id).enqueue(copies))
+    }
+
+    @Synchronized
+    fun outbox() = state.pending.map { byId.getValue(it) }
+
+    @Synchronized
+    fun findOrder(id: String) = orders[id]
+
+    @Synchronized
+    fun releasePreview(id: String, receipt: RegtestReceipt?): ReleaseProposal? {
+        val record = state.orders[id] ?: return null
+        if (record.phase !in setOf(EscrowPhase.FUNDED, EscrowPhase.FULFILLED, EscrowPhase.RELEASE_REQUESTED)) return null
+        if (receipt == null || record.observed(receipt) != record) return null
+        return orders.getValue(id).proposal(receipt, record.revision)
+    }
+
+    private fun OrderRequest.proposal(receipt: RegtestReceipt, revision: Long): ReleaseProposal? {
+        if (!localAgents || !usesAgentKeys || order.exampleAmount) return null
+        return try {
+            releaseProposal(receipt, revision)
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
+    @Synchronized
+    fun csvOrders(): List<CsvOrder> = rows(state.orders, null, emptyList())
+
+    private fun rows(records: Map<String, Record>, added: OrderRequest?, events: List<NostrEnvelope>) =
+        records.map { (id, record) ->
+        val wrap = byId[record.request] ?: events.single { it.id == record.request }
+        val order = if (added != null && added.rumor.id == id) added else orders.getValue(id)
+        CsvOrder(order, wrap, record.revision, record.outpoint, record.phase)
+    }
+
+    @Synchronized
+    fun acknowledge(id: String) {
+        if (id in state.pending) commit(state.copy(pending = state.pending - id))
+    }
+
+    private fun handleCommand(rumor: NostrEnvelope, events: List<NostrEnvelope>) {
+        val command = EscrowCommand.parse(rumor, operator)
+        val id = command.orderId
+        val order = orders[id] ?: return
+        require(rumor.pubkey in order.members.take(2))
+        EscrowCommand.peer(rumor)?.let { require(it in order.members.take(2) && it != rumor.pubkey) }
+        val token = "$id:${rumor.pubkey}:${command.requestId}"
+        if (token in state.processed) return
+        val stored = state.orders.getValue(id)
+        if (stored.payout != null && command.type != EscrowAction.STATUS) return
+        val receipt = stored.payout?.coin ?: requireNotNull(lookup)(order.contract(), order.order.sats)
+        val current = stored.observed(receipt)
+        val phase = current.phase
+        val error = when {
+            command.type == EscrowAction.STATUS -> null
+            current != stored || command.revision != current.revision -> "stale_revision"
+            order.usesAgentKeys && command.type == EscrowAction.FULFILLED -> "action_unavailable"
+            order.precommitted && command.type in setOf(EscrowAction.RELEASE, EscrowAction.REFUND) ->
+                "action_unavailable"
+            command.type !in phase.traderActions(counterparty = rumor.pubkey == order.counterparty) ->
+                "action_unavailable"
+            else -> null
+        }
+        val next = when {
+            error != null -> current
+            command.type == EscrowAction.STATUS -> recoverValidation(order, current, receipt)
+            else -> current.advance(command.type, rumor.pubkey)
+        }
+        val copies = if (next.phase == EscrowPhase.RESOLVED) {
+            val decision = requireNotNull(order.readReply(opened(next.decisions.first())).resolution)
+            replyCopies(order, next, receipt, command.requestId, error,
+                listOf(rumor.pubkey, operator), resolution = decision)
+        } else if (next == stored) {
+            replyCopies(order, next, receipt, command.requestId, error, listOf(rumor.pubkey))
+        } else {
+            replyCopies(order, next, receipt, command.requestId, error)
+        }
+        val saved = if (next.phase == EscrowPhase.RESOLVED) next.copy(decisions = next.decisions + copies.last().id)
+        else next
+        commit(state.copy(events = events, orders = state.orders + (id to saved),
+            processed = state.processed + token).enqueue(copies))
+    }
+
+    // A status request can acknowledge a pre-upgrade offer without asking for another nonce.
+    private fun recoverValidation(order: OrderRequest, current: Record, receipt: RegtestReceipt?): Record {
+        if (current.phase != EscrowPhase.FUNDED || current.validation != null || current.nonceWrap == null) {
+            return current
+        }
+        val wrap = byId.getValue(current.nonceWrap)
+        val rumor = requireNotNull(handleKind1059EventFull(wrap, key))
+        val plan = order.releaseProposal(requireNotNull(receipt), current.revision)
+        val offer = order.readPacket(rumor, plan)
+        require(offer.isOffer)
+        return if (runCatching { offer.checkTime() }.isSuccess) {
+            current.copy(validation = SigningValidation(rumor.id, offer.sessionId, offer.expiresAt))
+        } else current
+    }
+
+    private fun acceptRelease(release: SignedRelease, rumor: NostrEnvelope, events: List<NostrEnvelope>) {
+        val order = orders[release.orderId] ?: return
+        val current = state.orders.getValue(release.orderId)
+        if (current.payout != null) return
+        if (release.mediated) {
+            require(current.phase == EscrowPhase.RESOLVED && release.revision == current.revision)
+            val coin = requireNotNull(requireNotNull(lookup)(order.contract(), order.order.sats))
+            require(current.observed(coin) == current)
+            val wrap = requireNotNull(current.decisions.firstOrNull { opened(it).id == release.reference })
+            val pending = Payout(events.last().id, coin, null, decisionWrap = wrap)
+            verifyClaim(order, pending, release, rumor)
+            val queued = current.copy(payout = pending)
+            commit(state.copy(events = events, orders = state.orders + (release.orderId to queued)))
+            return
+        }
+        val expected = if (release.refund) EscrowPhase.REFUND_READY else EscrowPhase.FULFILLED
+        require(order.precommitted && current.phase == expected && current.revision == release.revision)
+        require(current.actor == order.counterparty && current.firstConfirmedRevision != null)
+        val coin = requireNotNull(requireNotNull(lookup)(order.contract(), order.order.sats))
+        require(current.observed(coin) == current)
+        val proof = requireNotNull(current.validation)
+        val plan = order.releaseProposal(coin, current.revision - 1, release.refund)
+        order.initialOffer(plan).checkTime()
+        release.verify(order, rumor, plan, proof)
+        // Persist the encrypted submission before the RPC, so restart retries only the identical transaction.
+        val queued = current.copy(payout = Payout(events.last().id, coin, proof))
+        commit(state.copy(events = events, orders = state.orders + (release.orderId to queued)))
+    }
+
+    private fun verifyClaim(order: OrderRequest, payout: Payout, release: SignedRelease, rumor: NostrEnvelope) {
+        val approval = opened(requireNotNull(payout.decisionWrap))
+        val decision = requireNotNull(order.readReply(approval).resolution)
+        decision.verify(order, payout.coin)
+        decision.verifyClaim(order, approval, rumor, release)
+    }
+
+    private fun verifiedRelease(order: OrderRequest, payout: Payout): Pair<SignedRelease, NostrEnvelope> {
+        val wrap = byId.getValue(payout.wrapId)
+        val rumor = requireNotNull(handleKind1059EventFull(wrap, key))
+        val release = requireNotNull(SignedRelease.parse(rumor.content))
+        if (release.mediated) verifyClaim(order, payout, release, rumor)
+        else {
+            val plan = order.releaseProposal(payout.coin, release.revision - 1, release.refund)
+            release.verify(order, rumor, plan, requireNotNull(payout.proof))
+        }
+        return release to rumor
+    }
+
+    /** Do not send a saved transaction or deliver any queued replies until every order has been checked. */
+    @Synchronized
+    fun reconcile(core: RegtestMonitor) {
+        checkRecovery()
+        val cursor = core.fundingCursor()
+        val receipts = mutableMapOf<String, RegtestReceipt?>()
+        val depths = mutableMapOf<String, Int>()
+        for ((id, order) in orders) {
+            val record = state.orders.getValue(id)
+            val payout = record.payout
+            if (payout == null) {
+                receipts[id] = core.receipt(order.contract(), order.order.sats)
+            } else {
+                val (release, _) = verifiedRelease(order, payout)
+                depths[id] = core.inspectRelease(release, payout.coin)
+            }
+        }
+        check(core.fundingCursor() == cursor) { "Chain changed during mediator recovery; retry startup" }
+        for ((id, order) in orders) {
+            val record = state.orders.getValue(id)
+            val payout = record.payout
+            if (payout != null) {
+                val depth = depths.getValue(id)
+                if (depth >= 0) refreshPayout(order, record, payout, depth)
+            } else observe(id, order, record, receipts.getValue(id))
+        }
+    }
+
+    private fun refreshPayout(
+        order: OrderRequest, current: Record, payout: Payout, observedDepth: Int? = null
+    ): RatedSettlement? {
+        val (release, rumor) = verifiedRelease(order, payout)
+        val depth = observedDepth ?: requireNotNull(settlement)(release, payout.coin)
+        val phase = when {
+            depth == 0 -> EscrowPhase.BROADCAST
+            release.refund -> EscrowPhase.REFUNDED
+            else -> EscrowPhase.COMPLETED
+        }
+        if (current.phase != phase) updatePayout(order, current, payout, release, rumor, depth, phase)
+        if (depth <= 0 || !order.usesAgentKeys || order.order.exampleAmount) return null
+        return RatedSettlement(order.initiator, order.counterparty, release.mediated, release.refund,
+            "${payout.coin.txid}:${payout.coin.index}")
+    }
+
+    private fun updatePayout(
+        order: OrderRequest, current: Record, payout: Payout, release: SignedRelease,
+        rumor: NostrEnvelope, depth: Int, phase: EscrowPhase
+    ) {
+        val notice = PayoutNotice(release.txid, depth, rumor.id, release.refund, release.mediated)
+        val next = current.copy(revision = current.revision + 1, action = phase, actor = rumor.pubkey,
+            validation = null, payout = payout.copy(notice = notice))
+        val copies = replyCopies(order, next, payout.coin)
+        commit(state.copy(orders = state.orders + (order.rumor.id to next)).enqueue(copies))
+    }
+
+    private fun handleSigning(rumor: NostrEnvelope, events: List<NostrEnvelope>) {
+        val incoming = requireNotNull(SigningPacket.parse(rumor.content))
+        val id = incoming.orderId
+        val order = orders[id] ?: return
+        val stored = state.orders.getValue(id)
+        if (rumor.pubkey !in order.members.take(2) || stored.payout != null) return
+        if (stored.phase != EscrowPhase.FUNDED && !(stored.refundPending && incoming.refund)) return
+        val receipt = requireNotNull(lookup)(order.contract(), order.order.sats) ?: return
+        require(stored.observed(receipt) == stored)
+        val proposal = order.releaseProposal(receipt, stored.revision, incoming.refund)
+        val packet = order.readPacket(rumor, proposal)
+        val token = "$id:${rumor.pubkey}:${packet.sessionId}"
+        if (token in state.processed) return
+        packet.checkTime()
+        val base = state.copy(events = events, processed = state.processed + token)
+        val validation = SigningValidation(rumor.id, packet.sessionId, packet.expiresAt)
+        if (packet.isOffer) {
+            require(packet.commands == null)
+            stored.nonceWrap?.let { previousId ->
+                val previous = byId.getValue(previousId)
+                val old = order.readPacket(requireNotNull(handleKind1059EventFull(previous, key)), proposal)
+                require(old.expiresAt <= kotlin.time.Clock.System.now().epochSeconds)
+            }
+            val next = stored.copy(nonceWrap = events.last().id, validation = validation)
+            val copies = replyCopies(order, next, receipt)
+            commit(base.copy(orders = state.orders + (id to next)).enqueue(copies))
+        } else {
+            val buyer = acceptedOffer(order, stored, proposal)
+            packet.verifySeller(order, receipt, buyer)
+            val outcome = if (packet.refund) EscrowPhase.REFUND_READY else EscrowPhase.FULFILLED
+            val next = stored.copy(revision = stored.revision + 1, action = outcome,
+                actor = rumor.pubkey, validation = validation)
+            val copies = replyCopies(order, next, receipt, packet.sessionId)
+            commit(base.copy(orders = state.orders + (id to next)).enqueue(copies))
+        }
+    }
+
+    private fun acceptedOffer(order: OrderRequest, stored: Record, proposal: ReleaseProposal): SigningPacket {
+        if (order.precommitted) {
+            require(stored.firstConfirmedRevision == stored.revision || stored.refundPending)
+            return order.initialOffer(proposal)
+        }
+        val wrap = byId.getValue(requireNotNull(stored.nonceWrap))
+        val source = requireNotNull(handleKind1059EventFull(wrap, key))
+        val offer = order.readPacket(source, proposal)
+        require(stored.validation == SigningValidation(source.id, offer.sessionId, offer.expiresAt))
+        return offer
+    }
+
+    private fun replyCopies(
+        order: OrderRequest,
+        record: Record,
+        receipt: RegtestReceipt?,
+        requestId: String? = null,
+        error: String? = null,
+        recipients: List<String> = order.members,
+        resolution: Resolution? = null
+    ): List<NostrEnvelope> {
+        val id = order.order.reference
+        val quote = order.contract().quote(id, order.order.sats)
+        val phase = record.phase
+        val signed = order.usesAgentKeys && phase == EscrowPhase.FUNDED
+        val actions = phase.actions().filterNot {
+            (signed && it == EscrowAction.FULFILLED) ||
+                (order.precommitted && phase != EscrowPhase.REFUND_READY && it == EscrowAction.REFUND)
+        }
+        val details = if (localAgents) EscrowState(
+            phase, record.actor, requestId, error, actions, "LEP-01", "regtest", 1,
+            roleCommands = true, signedFulfillment = signed
+        ) else null
+        val settlement = when {
+            phase == EscrowPhase.REFUND_READY ->
+                order.releaseProposal(requireNotNull(receipt), record.revision - 1, true)
+            order.precommitted && (record.refundPending || signed && record.firstConfirmedRevision == record.revision) -> {
+                val plan = order.releaseProposal(requireNotNull(receipt), record.revision, record.refundPending)
+                plan.takeIf { runCatching { order.initialOffer(it).checkTime() }.isSuccess }
+            }
+            else -> null
+        }
+        val validation = record.validation ?: settlement?.let { order.initialValidation(it) }
+        val message = order.reply(OrderUpdate(record.revision, quote, receipt, details,
+            validation = validation, settlement = settlement, payout = record.payout?.notice, resolution = resolution))
+        val copies = recipients.map { wrapMessage(key, message, it) }
+        if (order.externalFunding || record.validation != null) return copies
+        if (error != null || receipt == null || phase !in setOf(
+                EscrowPhase.FUNDED, EscrowPhase.FULFILLED, EscrowPhase.RELEASE_REQUESTED
+            )) return copies
+        val proposal = order.proposal(receipt, record.revision) ?: return copies
+        val preview = order.proposalMessage(proposal, phase == EscrowPhase.FUNDED)
+        return copies + recipients.map { wrapMessage(key, preview, it) }
+    }
+
+    private fun observe(id: String, order: OrderRequest, current: Record, receipt: RegtestReceipt?) {
+        val next = current.observed(receipt)
+        if (next != current) {
+            val copies = replyCopies(order, next, receipt)
+            commit(state.copy(orders = state.orders + (id to next)).enqueue(copies))
+        }
+    }
+
+    fun refresh(lookup: (RegtestEscrow, Long) -> RegtestReceipt?) {
+        settlements = null
+        val confirmed = mutableMapOf<String, RatedSettlement>()
+        val pending = synchronized(this) { orders.toMap() }
+        var payoutFailure: Exception? = null
+        for ((id, order) in pending) {
+            synchronized(this) {
+                val current = state.orders.getValue(id)
+                if (current.payout != null) {
+                    // A rejected spend must not stall unrelated orders. Retry on the next worker tick.
+                    try {
+                        refreshPayout(order, current, current.payout)?.let { confirmed[id] = it }
+                    } catch (failure: Exception) {
+                        payoutFailure = failure
+                    }
+                    return@synchronized
+                }
+                observe(id, order, current, lookup(order.contract(), order.order.sats))
+            }
+        }
+        payoutFailure?.let { throw it }
+        settlements = confirmed
+    }
+
+    private fun commit(next: Snapshot, added: OrderRequest? = null) {
+        val appended = next.events.subList(state.events.size, next.events.size)
+        if (encrypted != null) {
+            val changes = if (next.orders === state.orders) emptyMap()
+                else next.orders.filter { (id, record) -> state.orders[id] != record }
+            val delta = MailboxChange(appended, changes, next.pending - state.pending, state.pending - next.pending,
+                if (next.processed === state.processed) emptySet() else next.processed - state.processed)
+            encrypted.commit(Json.encodeToString(delta), rows(changes, added, appended))
+        } else {
+            check(next.events.size <= MAX_EVENTS) { "Local mailbox full" }
+            saveFile(next)
+        }
+        appended.forEach { byId[it.id] = it }
+        state = next
+        deliveries.value = next.events
+    }
+
+    private fun saveFile(next: Snapshot) {
+        val temp = file.resolveSibling("${file.fileName}.tmp")
+        FileOutputStream(temp.toFile()).use {
+            it.write(Json.encodeToString(next).encodeToByteArray())
+            it.fd.sync()
+        }
+        Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    }
+}
+
+private fun OrderRequest.helpReply(requestId: String, phase: EscrowPhase, local: Boolean): NostrEnvelope {
+    val instructions = buildString {
+        if (phase == EscrowPhase.AWAITING_FUNDING) {
+            appendLine("Initiator: check the amount and mediator before funding the escrow address.")
+            appendLine("Counterparty: wait for confirmation before fulfilling the obligation.")
+        } else appendLine(phase.title)
+        if (local) {
+            for (action in phase.actions()) {
+                when (action) {
+                    EscrowAction.FULFILLED -> appendLine("Counterparty: use Sign & fulfill on the public nonce")
+                    EscrowAction.RELEASE -> appendLine("/release - Initiator requests payout to the counterparty")
+                    EscrowAction.REFUND -> appendLine("/refund - Counterparty requests a refund to the initiator")
+                    EscrowAction.DISPUTE -> appendLine("/dispute - Ask the mediator for help")
+                    EscrowAction.STATUS -> Unit
+                }
+            }
+            appendLine("/status - Check the order")
+        }
+        append("/help - Show these instructions")
+    }
+    val help = buildJsonObject {
+        put("Type", "escrow.help")
+        put("OrderId", rumor.id)
+        val commands = phase.roleCommands(structured).mapValues { (_, actions) ->
+            if (usesAgentKeys) actions - EscrowAction.FULFILLED.slash else actions
+        }
+        put("Commands", Json.encodeToJsonElement(if (local) commands else emptyMap()))
+        put("Instructions", Json.encodeToJsonElement(instructions.lines()))
+    }
+    val content = helpJson.encodeToString(help)
+    return EventFactory.createUnsignedEvent(members.last(), rumor.kind, content, {
+        members.forEach { p(it) }
+        e(rumor.id)
+        raw("localpleb-regtest-chat", "v1")
+        listing?.let { subject(it.id) }
+        raw("reply-to", requestId)
+    })
+}

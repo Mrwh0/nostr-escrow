@@ -1,0 +1,104 @@
+package com.localpleb.server
+
+import com.localpleb.shared.data.repository.useLocalTestRelay
+import com.localpleb.shared.escrow.Fallback
+import com.localpleb.shared.escrow.RegtestEscrow
+import io.ktor.http.ContentType
+import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.Application
+import io.ktor.server.application.log
+import io.ktor.server.cio.CIO
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.request.contentType
+import io.ktor.server.request.receiveChannel
+import io.ktor.server.response.respondText
+import io.ktor.server.routing.get
+import io.ktor.server.routing.post
+import io.ktor.server.routing.routing
+import io.ktor.utils.io.readBuffer
+import kotlinx.io.readByteArray
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
+import java.nio.file.Path
+
+private const val MAX_REQUEST_BYTES = 1024
+private const val PORT = 8787
+
+fun main(args: Array<String>) {
+    if (args.size == 2 && args[0] == "--regtest-operator-id") {
+        val key = readIdentity(Path.of(args[1]))
+        try {
+            println(key.xOnlyPublicKey().value.toHexString())
+        } finally {
+            key.value.fill(0)
+        }
+    } else if (args.size == 2 && args[0] == "--check-regtest-backup") {
+        checkRecoveredOperator(Path.of(args[1]))
+    } else if (args.contentEquals(arrayOf("--regtest-bot", "--local-relay"))) {
+        useLocalTestRelay()
+        startRegtestBot(network = true, local = true)
+    } else if (args.contentEquals(arrayOf("--regtest-bot", "--nostr"))) {
+        startRegtestBot(network = true)
+    } else if (args.contentEquals(arrayOf("--regtest-bot"))) {
+        startRegtestBot(network = false)
+    } else {
+        require(args.isEmpty())
+        embeddedServer(CIO, host = "127.0.0.1", port = PORT) { escrowRoutes() }.start(wait = true)
+    }
+}
+
+@Serializable
+private data class PreviewRequest(
+    val buyer: String,
+    val seller: String,
+    val mediator: String,
+    val delayBlocks: Int
+)
+
+internal fun Application.escrowRoutes(mode: String = "preview-only") {
+    val logger = log
+    routing {
+        get("/health") {
+            call.respondText("""{"network":"regtest","mode":"$mode"}""", ContentType.Application.Json)
+        }
+        post("/v1/regtest/preview") {
+            if (!call.request.contentType().match(ContentType.Application.Json)) {
+                return@post call.respondText("Expected JSON", status = HttpStatusCode.UnsupportedMediaType)
+            }
+            val bytes = call.receiveChannel().readBuffer(MAX_REQUEST_BYTES + 1L).readByteArray()
+            if (bytes.size > MAX_REQUEST_BYTES) {
+                return@post call.respondText("Request too large", status = HttpStatusCode.PayloadTooLarge)
+            }
+            val contract = try {
+                val input = Json.decodeFromString<PreviewRequest>(bytes.decodeToString())
+                RegtestEscrow(input.buyer, input.seller, input.mediator, input.delayBlocks)
+            } catch (_: IllegalArgumentException) {
+                return@post call.respondText("Invalid regtest contract", status = HttpStatusCode.BadRequest)
+            }
+            logger.info("regtest: computed public contract preview")
+            call.respondText(contract.preview().toString(), ContentType.Application.Json)
+        }
+    }
+}
+
+private fun RegtestEscrow.preview() = buildJsonObject {
+    put("network", "regtest")
+    put("warning", "Unauthenticated preview only. Do not fund.")
+    put("delayBlocks", disputeBlocks)
+    put("address", address)
+    put("scriptPubKey", scriptPubKey)
+    put("internalKey", internalKey)
+    put("merkleRoot", merkleRoot)
+    putJsonObject("leaves") {
+        for (path in Fallback.entries) {
+            putJsonObject(if (path == Fallback.BUYER_MEDIATED) "buyer" else "seller") {
+                put("script", script(path))
+                put("leafHash", leafHash(path))
+                put("controlBlock", controlBlock(path))
+            }
+        }
+    }
+}

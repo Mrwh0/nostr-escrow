@@ -1,0 +1,99 @@
+# Regtest operator state and archives
+*.enc
+*.nsec
+*.key
+orders.csv
+*mailbox.json
+operator.lock
+
+# --- OS ---
+.DS_Store
+
+# --- Gradle / Build ---
+.gradle/
+.kotlin/
+**/build/
+/build/
+app/build/
+local.properties
+/local.properties
+captures/
+.cxx
+/.cxx/
+.externalNativeBuild
+/.externalNativeBuild/
+*.class
+*.hprof
+*.ec
+
+# --- Android ---
+*.apk
+*.aab
+*.ap_
+*.ap_*
+*.dex
+
+# --- Signing / Secrets (never commit) ---
+*.jks
+*.keystore
+keystore.properties
+signing.properties
+
+# --- IDEs / Editors ---
+.idea/
+.vscode/
+*.iml
+*.ipr
+*.iws
+
+# --- Node / JS ---
+node_modules/
+package-lock.json
+.npm/
+.vercel/
+.vercelignore
+
+# --- Test / Debug / Reports ---
+__pycache__/
+*.pyc
+*.har
+output.json
+
+# --- Generated Apple framework ---
+iosApp/Frameworks/Shared.xcframework/
+
+# --- Local env / secrets (never commit) ---
+*.env
+.env
+.env.*
+vercel.env
+!*.env.example
+
+# --- Logs (never commit) ---
+*.log
+# Supabase / Vercel log exports (may contain user identifiers and tokens)
+supabase_logs.json
+
+# --- Backups and scratch files ---
+*.bak
+*.orig
+*.txt
+scp
+*.scp
+
+# --- Agent working directories ---
+/ai
+/amethyst
+/deduplication
+/events
+/state
+/test
+/ref
+/reference
+/nostr_reference
+/nostr_TODO.md
+/TODO.md
+/pocAndroidbak*
+/raw_assets
+/screenshots
+/temp

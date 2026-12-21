@@ -1,0 +1,72 @@
+name: Mediator regtest
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          path: mediator
+      - uses: actions/checkout@v6
+        with:
+          repository: Mrwh0/lep-protocol
+          ref: f5a3af488d5957504698f0b617428cac3c0788fc
+          persist-credentials: false
+          path: protocol
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Build and verify the pinned LEP artifacts
+        working-directory: protocol
+        run: |
+          ./gradlew --no-daemon localRelease
+          sha256sum --check --strict release.sha256
+          ./gradlew --no-daemon publishToMavenLocal
+      - name: Prepare disconnected integration tools
+        working-directory: ${{ runner.temp }}
+        run: |
+          python3 -m pip install cryptography==46.0.5 psycopg2-binary==2.9.11
+          test -x "$(pg_config --bindir)/initdb"
+          curl -fsSL --retry 3 https://bitcoincore.org/bin/bitcoin-core-29.0/bitcoin-29.0-x86_64-linux-gnu.tar.gz -o core.tar.gz
+          echo 'a681e4f6ce524c338a105f214613605bac6c33d58c31dc5135bbc02bc458bb6c  core.tar.gz' | sha256sum -c -
+          tar -xzf core.tar.gz bitcoin-29.0/bin/bitcoin-cli bitcoin-29.0/bin/bitcoind
+          curl -fsSL --retry 3 https://github.com/fiatjaf/nak/releases/download/v0.23.0/nak-nodb-v0.23.0-linux-amd64 -o nak
+          echo '3b1c429aff08c299642a28ba1e1b9173ec9d50a1d84703ebd40c2125071dc19c  nak' | sha256sum -c -
+          chmod 700 nak
+      - name: Test encrypted storage, settlement and recovery
+        working-directory: mediator
+        env:
+          BITCOIN_BIN: ${{ runner.temp }}/bitcoin-29.0/bin
+          NAK_BIN: ${{ runner.temp }}/nak
+          LOCALPLEB_CORE_TEST: '1'
+          LOCALPLEB_PG_TEST: '1'
+          LOCALPLEB_OPERATOR_HOME: ${{ runner.temp }}/test-operator
+        run: |
+          python3 -B scripts/test_encrypted_orders.py
+          ./gradlew --no-daemon verifyLep test distZip
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          suites = [ET.parse(p).getroot() for p in Path("build/test-results/test").glob("TEST-*.xml")]
+          if not suites or not sum(int(s.attrib["tests"]) for s in suites):
+              raise SystemExit("Missing JVM test results")
+          if any(int(s.attrib["skipped"]) for s in suites):
+              raise SystemExit("Integration tests were skipped")
+          PY
+          sha256sum build/distributions/nostr-escrow.zip > distribution.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nostr-escrow-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            mediator/build/distributions/nostr-escrow.zip
+            mediator/distribution.sha256
