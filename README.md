@@ -343,7 +343,10 @@ Remote CI checks out the exact `0.1.0-regtest.24` protocol commit and verifies i
 For the optional Android buyer / Chrome seller integration, follow the
 `Isolated Android buyer` section of `docs/plans/offline-seller-regtest-plan.md`
 in the matching localplebKMP checkout. `LOCALPLEB_ANDROID_BUYER` selects an
-explicit ADB serial. The tests expect the separate `com.localpleb.shared.asyncbuyer`
+explicit physical ADB serial and opts into the two `PhysicalBuyer` tests.
+Without a serial the backend suite runs without device tests. Selecting
+a phone without `LOCALPLEB_WASM_CLIENT` fails instead of silently skipping.
+The tests expect the separate `com.localpleb.shared.asyncbuyer`
 instrumentation package already installed; they never install or reset apps.
 
 ### Backend settlement checks

@@ -45,6 +45,11 @@ tasks.named("compileKotlin") { dependsOn(verifyLep) }
 tasks.processResources { from("scripts/merge_orders.sql") }
 tasks.test {
     val browserClient = providers.environmentVariable("LOCALPLEB_WASM_CLIENT").orElse("")
+    val buyer = providers.environmentVariable("LOCALPLEB_ANDROID_BUYER").orElse("")
+    inputs.property("androidBuyer", buyer)
+    useJUnit {
+        if (buyer.get().isBlank()) excludeCategories("com.localpleb.server.PhysicalBuyer")
+    }
     inputs.property("wasmClient", browserClient)
     outputs.upToDateWhen { browserClient.get().isEmpty() }
     systemProperty("localpleb.testClasspath", classpath.asPath)

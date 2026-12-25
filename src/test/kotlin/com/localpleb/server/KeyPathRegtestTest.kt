@@ -48,6 +48,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assume.assumeTrue
+import org.junit.experimental.categories.Category
 import java.net.ServerSocket
 import java.nio.file.Files
 import java.nio.file.Path
@@ -59,6 +60,8 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import fr.acinq.bitcoin.PrivateKey as BitcoinKey
+
+internal interface PhysicalBuyer
 
 /** Opt-in. Never connect to the developer's running node or use saved participant keys. */
 class KeyPathRegtestTest {
@@ -440,14 +443,18 @@ class KeyPathRegtestTest {
         encryptedCycle(direct = false, asyncV6 = true, refund = true, agreed = true)
 
     @Test
+    @Category(PhysicalBuyer::class)
     fun androidSellerLastPayout() = androidCycle(false)
 
     @Test
+    @Category(PhysicalBuyer::class)
     fun androidSellerLastRefund() = androidCycle(true)
 
     private fun androidCycle(refund: Boolean) {
         val serial = System.getenv("LOCALPLEB_ANDROID_BUYER")
-        assumeTrue(!serial.isNullOrBlank() && browserClient != null)
+        require(!serial.isNullOrBlank() && browserClient != null) {
+            "Physical buyer tests require LOCALPLEB_ANDROID_BUYER and LOCALPLEB_WASM_CLIENT"
+        }
         encryptedCycle(direct = false, asyncV6 = true, refund = refund, agreed = refund,
             android = AndroidBuyer(requireNotNull(serial), data, operator.pub()))
     }
