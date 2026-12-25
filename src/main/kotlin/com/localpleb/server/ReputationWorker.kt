@@ -23,7 +23,8 @@ import java.nio.file.Path
 import kotlin.time.Clock
 
 internal data class RatedSettlement(
-    val initiator: String, val counterparty: String, val mediated: Boolean, val refund: Boolean, val outpoint: String
+    val initiator: String, val counterparty: String, val mediated: Boolean, val refund: Boolean, val outpoint: String,
+    val agreedRefund: Boolean = false
 )
 
 /** Rebuild rather than increment: a retry, restart or reorg cannot count an order twice. */
@@ -32,7 +33,8 @@ internal fun aggregate(confirmed: Map<String, RatedSettlement>): Map<String, Rep
     val spent = mutableSetOf<String>()
     for (order in confirmed.values) {
         require(order.initiator != order.counterparty && spent.add(order.outpoint))
-        if (order.mediated) {
+        require(!order.agreedRefund || (order.mediated && order.refund))
+        if (order.mediated && !order.agreedRefund) {
             val loser = if (order.refund) order.counterparty else order.initiator
             val old = scores[loser] ?: Reputation()
             scores[loser] = old.copy(negative = old.negative + 1)
@@ -46,18 +48,22 @@ internal fun aggregate(confirmed: Map<String, RatedSettlement>): Map<String, Rep
     return scores
 }
 
-private const val LOOPBACK = "ws://127.0.0.1:7777"
 private const val BATCH_MS = 60_000L
 
-internal class ReputationPublisher(private val signer: SecureSigner, private val relay: NostrRelayRepository) {
+internal class ReputationPublisher(
+    private val signer: SecureSigner, private val relay: NostrRelayRepository, port: Int = 7777
+) {
+    private val endpoint = "ws://127.0.0.1:$port"
     private val pending = mutableMapOf<String, NostrEnvelope>()
 
-    suspend fun sync(orders: Map<String, RatedSettlement>, now: Long) {
+    suspend fun sync(orders: Map<String, RatedSettlement>, now: Long): Boolean {
         val totals = aggregate(orders)
         require(orders.values.none { signer.pubKeyHex == it.initiator || signer.pubKeyHex == it.counterparty })
         // The pilot mailbox is bounded to 32 orders (at most 64 subjects).
         val filter = Filter(kinds = listOf(REPUTATION_KIND), authors = listOf(signer.pubKeyHex), limit = 100)
-        val page = relay.fetchPage(LOOPBACK, filter) ?: return
+        val page = relay.fetchPage(endpoint, filter) ?: return false
+        if (page.size >= 100) return false
+        var complete = true
         val previous = latestAssertions(page, signer.pubKeyHex, now)
         pending.keys.retainAll(previous.keys + totals.keys)
         for (subject in previous.keys + totals.keys) {
@@ -67,13 +73,18 @@ internal class ReputationPublisher(private val signer: SecureSigner, private val
                 pending.remove(subject)
                 continue
             }
-            if (old != null && old.event.createdAt >= now) continue
+            if (old != null && old.event.createdAt >= now) {
+                complete = false
+                continue
+            }
             val event = pending[subject]?.takeIf {
                 now - it.createdAt < REPUTATION_LIFETIME / 2 && it.createdAt > (old?.event?.createdAt ?: 0) &&
                     latestAssertions(listOf(it), signer.pubKeyHex, now)[subject]?.score == score
             } ?: score.sign(subject, now, signer).also { pending[subject] = it }
-            if (relay.publishEvent(listOf(LOOPBACK), event)[LOOPBACK] == true) pending.remove(subject)
+            if (relay.publishEvent(listOf(endpoint), event)[endpoint] == true) pending.remove(subject)
+            else complete = false
         }
+        return complete
     }
 }
 

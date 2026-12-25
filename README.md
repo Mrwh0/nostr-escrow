@@ -1,7 +1,8 @@
 # Nostr escrow mediator
 
 Standalone Kotlin/JVM operator for LEP-01, LEP-02 and LEP-03 on disconnected
-Bitcoin Core regtest. The mediator receives NIP-17 messages, observes funding,
+Bitcoin Core regtest, with opt-in seller-last v6 on Testnet3 via Blockstream.
+The mediator receives NIP-17 messages, observes funding,
 verifies signed settlements, delivers encrypted replies and supports a local
 dispute console. It does not operate a shop, hold participant keys or require
 a Compose client or marketplace.
@@ -9,12 +10,309 @@ a Compose client or marketplace.
 ## Build and test
 
 Use JDK 21. In the separate `lep-protocol` checkout first run
-`./gradlew localRelease` and `./gradlew publishToMavenLocal`. This installs
-`org.localpleb:lep-protocol-jvm:0.1.0-regtest.2` locally. Then in this repo:
+`./gradlew localRelease`, `sha256sum --check --strict release.sha256` and
+`./gradlew publishToMavenLocal`. This installs
+`org.localpleb:lep-protocol-jvm:0.1.0-regtest.24` locally. Then in this repo:
 
 ```sh
 ./gradlew verifyLep test distZip
 python3 -B scripts/test_encrypted_orders.py
+```
+
+## Testnet3 (experimental)
+
+Use `./gradlew installDist` and run `build/install/nostr-escrow/bin/nostr-escrow --check-testnet3`
+for a read-only genesis and tip check. No Bitcoin Core installation, wallet
+RPC, SSH or Blockstream key is needed. This mode uses the existing local
+NIP-17 relay, not public Nostr discovery. It does not start a second relay.
+
+For a new Testnet3 deployment use a distinct operator identity file (mode
+0600, same `NOSTR_PARTICIPANT_NPUB` and `NOSTR_PARTICIPANT_NSEC` format as
+Regtest) and a catalog in the format below, signed by the test seller and
+pinning the Testnet3 operator. Do not reuse the Regtest keys, home or catalog.
+In a dedicated shell, with `IDENTITY_FILE` and `CATALOG_FILE` set to absolute
+paths, run from this repository:
+
+```sh
+export LOCALPLEB_ESCROW_CHAIN=testnet3
+export LOCALPLEB_OPERATOR_HOME="$HOME/.local/share/nostr-escrow-testnet3"
+export LOCALPLEB_TESTNET3_CATALOG="$CATALOG_FILE"
+python3 -B scripts/migrate_postgres.py --secure --start
+# First initialization only, never for an existing mailbox:
+python3 -B scripts/migrate_postgres.py --secure --init-empty "$IDENTITY_FILE"
+python3 -B scripts/migrate_postgres.py --secure --verify
+build/install/nostr-escrow/bin/nostr-escrow --testnet3-bot --local-relay
+```
+
+Keep these variables set for all database operations. The private cluster
+is under `testnet3-bot/secure-pg`. The process uses loopback port 8789 and
+the existing dispute console. It sends signed transactions to Blockstream
+only after LEP authorization. It does not sweep fees. Preserve the database,
+keys and one-use nonce journal; never roll a signing device back to a snapshot.
+
+The operator checks the selected genesis, stable tip, block membership,
+transaction bytes, script, amount, outpoint and spend status. Blockstream
+can observe address queries and can misreport inclusion. API errors are
+not confirmations. If broadcasting times out, inspect the original txid;
+do not create a replacement order. Running beside Core with loopback RPC
+is a planned alternative, not part of this mode.
+
+## Regtest
+
+`--regtest-bot --local-relay` opens the PostgreSQL mailbox in recovery mode
+unless `LOCALPLEB_REGTEST_CATALOG` points to an operator-approved JSON file
+with `buyer`, `seller`, `operator` (hex public keys) and `listings` (signed
+kind-30018 events). Optional `directLimitSat` allows direct orders between
+the pinned parties up to that amount; omitted or zero disables them.
+Use a separate disposable operator home and disconnected Regtest node.
+Only fresh precommitted LEP orders are admitted. The bot issues the contract,
+watches funding and reports settlement in the same chat. No seller setup
+round is required. This is not a v6 preauthorization. The separate v6 desk
+cannot service these orders. The console shows the separate service output
+for applicable payouts. Preserve authenticated order references for offline
+recovery of `operator-fee` outputs. The bot does not sweep them.
+
+For seller-last v6 orders the catalog bot signs only payouts on the key path.
+New regtest.22 orders allow the seller to send `escrow.refund.consent`
+instead of fulfillment. The bot stores the authenticated gift wrap in the
+encrypted mailbox. At 144 confirmations it rechecks the consent and deposit
+before signing the initiator + mediator leaf. The initiator must claim.
+Without consent a dispute requires operator review. Both refund outcomes
+pay the committed 1% service fee unless below dust. Only confirmed agreed
+refunds count positive for both traders; a dispute loss counts negative
+for the losing trader. Earlier orders retain their original fees.
+The bot observes already submitted regtest.20
+key-path refunds but will not resubmit them or give them trade credit.
+The 1,008-block trader-only emergency leaf is unchanged.
+
+The catalog bot saves a one-use encrypted seed in
+`regtest-bot/async-v6-nonces/` before quoting. Do not copy, roll back or
+restore this directory from backups. Keep its `.used` markers. PostgreSQL
+stores the public nonce and committed reply copies, not the seed. The bot
+burns the seed before signing; interruption before the SQL commit can block
+immediate settlement. Do not retry with an old seed. Review the delayed
+recovery paths instead. Never run multiple writers for the same operator.
+
+`PreauthorizationDesk` is a separate v6 Regtest component, not an enabled
+v5 inbox route. It requires a locally reviewed plan, witness-free native
+SegWit funding skeleton and authenticated invitation, proposal and trader
+nonce wraps. It checks the deposit and disconnected node, generates its
+nonce last, signs once and atomically saves the encrypted replies before
+returning them. No nonce seed, secret nonce or signed parent is journaled.
+The wallet still validates its complete parent, fee and signatures.
+
+An exact request retry returns the original four encrypted deliveries.
+Renewal requires explicit local selection of the current attempt to
+replace, fresh trader public nonces and unchanged funding and settlement.
+An old signature is not revoked. Local files alone cannot detect a consistent
+rollback of the entire operator home. Dispatch checks retained relay evidence
+before issuing or resending an approval.
+Do not use it as an automatic production signing endpoint.
+
+### Interrupted v6 writes
+
+Keep `v6-approvals/` and `v6-checkpoints/` together in the operator home.
+The desk stages a self-encrypted `.pending` record, persists a SHA-256
+checkpoint of its ciphertext, then promotes it to `.json`. Each stage uses
+atomic replacement and directory sync under the operator lock. The pending
+record binds the preceding ciphertext digest. A retry completes a matching
+interrupted write before evaluating the request, including when an older
+request arrives first. No reply leaves the desk before commit.
+
+After interruption rerun the same locally approved command. If the desk
+reports a missing or stale record, stop and reconcile the two directories
+against a trusted backup. Do not delete markers or pending records to retry.
+Older authenticated records without a checkpoint are enrolled on first use;
+this cannot detect a rollback predating enrollment. The sibling checkpoints
+detect restoring only one side, not malicious control of both directories.
+
+### Relay rollback check
+
+Both dispatch commands read a bounded page from the existing private
+mediator inbox, including when the operator supplies exact request IDs.
+An incomplete or full page blocks authorization. After committing locally,
+the desk publishes and reads back one self-addressed NIP-17 receipt before
+delivering any trader replies. It contains the invitation and order references,
+attempt ID and a digest of the four encrypted replies, not the database or
+private signing material. The traders still receive two wraps each.
+
+The desk retains the exact receipt and remembers earlier receipt IDs across
+renewals. If the relay has a self-authenticated receipt for this invitation
+that local history cannot account for, stop and reconcile against a trusted
+backup. Do not clear the relay or start with an empty operator home. No relay
+event authorizes a replacement. Exact retries restore missing copies with the
+original event IDs. Pre-receipt records acquire a receipt on exact replay.
+
+This only detects retained evidence. An empty, reset or selectively filtered
+relay cannot prove that an approval was never issued. Keep a single operator
+home per identity; independent concurrent homes are not coordinated by this check.
+
+### Read-only v6 dispute review
+
+Either trader can send `/dispute reason` and `/evidence details` as text
+in the original three-person order chat. With the same environment and
+locally reviewed terms as private dispatch, run:
+
+```sh
+bin/nostr-escrow --review-dispute-v6 /absolute/path/to/policy.json 17879 7777
+```
+
+The first port is the private setup relay; the second is the existing
+loopback chat relay (default 7777). Both reads are finite. No event is
+published. The operator must have the committed approval, matching private
+receipt, a live confirmed deposit and the original chat terms notice.
+The report binds both traders' evidence to the invitation, listing, order,
+attempt and funding outpoint. The digest identifies the reviewed snapshot,
+not an award. Treat the report as private; do not redirect to public logs.
+An omitted relay message cannot be detected from this view alone.
+
+The review accepts up to 32 distinct dispute and evidence entries. A full
+relay page or a pending approval blocks review. CSV runs from the funding
+confirmation, not the complaint. Review cannot freeze an output, revoke
+a signature, issue an award, sign a spend or broadcast a transaction.
+
+### Negotiated cancellation of a funded order
+
+For an undisputed refund, both traders must independently approve the
+same refund in the original order chat. Compare the transaction ID shown
+in both approvals. After 144 funding confirmations, explicitly run:
+
+```sh
+bin/nostr-escrow --cancel-regtest-v6 policy.json 17879 7777 REFUND_TXID
+```
+
+The desk verifies both seals, current attempt, deposit and exact refund,
+then commits the encrypted approvals and refund authorization before
+delivery. Retry the same command after a delivery interruption. It cannot
+replace a committed dispute outcome. No Bitcoin transaction is broadcast.
+Only the initiator can complete this refund. Unlike a dispute refund,
+confirmed voluntary cancellation counts positively for both traders.
+
+### Mediator decision
+
+If the terms were fulfilled, select `payout`; otherwise select `refund`.
+Use the evidence digest and corresponding transaction ID from the report.
+The operator alone makes this decision. After 144 confirmations:
+
+```sh
+bin/nostr-escrow --award-dispute-v6 policy.json 17879 7777 payout EVIDENCE_DIGEST PAYOUT_TXID
+```
+
+This signs the selected Bitcoin transaction and sends the mediator's
+signature to the original three-person chat. It does not broadcast. Only
+the recipient can complete this script path. Retry the exact same decision
+after interrupted delivery. The desk rejects a different outcome or new
+signing round once committed. This cannot revoke a previously signed spend.
+
+### V6 marketplace ratings (opt-in Regtest)
+
+Use the same operator identity, home, private relay and disconnected Core as
+dispatch. `pilot.json` is a JSON array of 1–32 local v6 policy objects
+(`{"terms": ...}`). The terms identify the orders; the current attempt and
+outcome come from authenticated records, never from the file. Include the
+complete consenting pilot, not just the trades in the latest batch.
+
+```sh
+bin/nostr-escrow --ratings-regtest-v6 pilot.json 17879
+```
+
+This previews the aggregate locally. To publish, set `LOCALPLEB_RATING_ORDERS`
+to the exact comma-separated order IDs and `LOCALPLEB_RATING_IDENTITY_FILE`
+to a separate owner-only issuer file. Never reuse an issuer with another
+pilot or the legacy worker: each batch replaces that issuer's entire snapshot.
+
+```sh
+bin/nostr-escrow --publish-ratings-regtest-v6 pilot.json 17879 7777
+```
+
+Only signed NIP-85 kind 30382 user totals go to the marketplace loopback
+relay. This is a one-shot batch, not a subscription. Repeat after chain
+changes and before the 30-day expiry. A failed batch may have delivered
+some assertions; retry the full set. Core must have unpruned block history.
+This bounded pilot scans backwards for settlements without requiring txindex.
+Neither a mediator decision nor a mempool spend changes a rating. A confirmed
+key-path settlement credits both parties; a confirmed matching decision
+counts only against the losing party. Unknown and trader-only paths are
+unrated. Missing local approvals or required relay receipts block the batch.
+
+### Unattended v6 catalog rehearsal (disconnected Regtest only)
+
+This command is for v6 invitations, not new precommitted LEP checkout.
+After authorization a separate worker watches the exact approved outpoint
+and signed parent on tip or mempool changes. On restart the desk rediscovers
+orders from the group relay, checks the saved approval and private receipt,
+and resumes observation without creating another signature. Keep both relay
+histories and the complete operator home. Observations are local diagnostics,
+not new chat messages or SQL rows. `NOT_SEEN` and `UNRESOLVED` are not
+permission to pay again. Confirmation is reversible after a reorg.
+
+`bin/nostr-escrow --rehearse-catalog-v6 catalog-policy.json 17879` polls
+the operator's sealed group invitations on loopback 7777. The local policy
+pins `buyer`, `seller`, `operator` (hex public keys) and `listings` (up to
+ten complete signed kind-30018 events). Only use disposable identities.
+The operator must approve this file before startup. The desk rebuilds the
+reference from the local listing ID, title and invitation salt, checks the
+price and fixed 308-sat mining fee, then requires the matching private
+invitation, funding plan and both traders' nonces via the normal v6 checks.
+The relay cannot choose the catalog or request replacement. No cancellation,
+dispute decision, trader signature, funding, broadcast or rating publication
+is automated. Keep the private relay running throughout a trade.
+
+### Private v6 dispatch (Regtest)
+
+The one-shot command signs one locally approved request, not every request
+in an inbox. Use a dedicated loopback `nak` relay, a disconnected Core
+datadir and a separate operator home. Port 7777 is reserved for the
+marketplace and refused here. There is no relay discovery or public fallback.
+Set `ESCROW_IDENTITY_FILE` to the owner-only operator identity file,
+`LOCALPLEB_OPERATOR_HOME` to the persistent private rehearsal directory,
+`BITCOIN_BIN` to the Core binary directory, and `LOCALPLEB_CORE_DATADIR`
+to the isolated node directory. `LOCALPLEB_CORE_RPC_PORT` defaults to 18788.
+
+```sh
+bin/nostr-escrow --sync-regtest-v6 /absolute/path/to/policy.json 17879
+```
+
+`policy.json` contains `{"terms": ...}` using the independently agreed
+`PreauthorizedEscrow` fields below. First run after the invitation: send the
+complete contract to both traders. Run again after the funding setup, proposal
+and both public nonces arrive: verify and authorize the exact spend. For an
+initial attempt, the policy can optionally pin `attempt`. Multiple distinct
+setups require explicit selection. For renewal, set both `attempt` and
+`replaceAttempt` in the local policy. No relay message authorizes renewal.
+Discovery fails closed at 100 gift wraps for the recipient. Use fresh
+disposable infrastructure for rehearsals; never clear an ongoing order.
+
+For manual recovery using exact incoming event IDs, the alternative is:
+
+```sh
+bin/nostr-escrow --dispatch-regtest-v6 /absolute/path/to/review.json 17879
+```
+
+The operator creates and checks the local JSON approval. Do not run a file
+supplied by a relay participant as the approval. The root fields are:
+
+- `terms`: the LEP `PreauthorizedEscrow` object (`invitation`, `initiator`,
+  `counterparty`, `mediator`, `sats`, `refund`, `mining`).
+- `funding`: `txid`, integer `vout` and `signedHash` (SHA-256 of the signed
+  funding bytes). `skeleton` is the witness-free transaction in lowercase
+  hex. Never include the signed parent or secret material.
+- `attempt`: the 32-byte signing attempt ID in lowercase hex. Only supply
+  `replaceAttempt` to explicitly replace the previously approved attempt.
+- `invitationId`, `proposalId`, `initiatorNonceId`, `counterpartyNonceId`:
+  distinct outer kind-1059 event IDs addressed to the mediator, not rumor IDs.
+
+The relay must retain these four incoming events for retries. The desk
+authenticates the sealed messages against the local approval. Dispatch
+checks existing deliveries, sends only missing encrypted copies and reads
+them back. Relay retention does not prove that a trader saved the response.
+On interrupted delivery rerun the same command with the same home and
+approval. If an unsigned trader nonce is lost, use a fresh ceremony instead.
+The command never funds or settles an escrow.
+
+```sh
+LOCALPLEB_CORE_TEST=1 BITCOIN_BIN=/path/to/core/bin NAK_BIN=/path/to/nak \
+  ./gradlew test --tests '*KeyPathRegtestTest.v6*'
 ```
 
 `verifyLep` checks the SHA-256 of the resolved LEP JAR before compilation.
@@ -36,15 +334,54 @@ They do not use the live database. This is not a mainnet operator.
 
 ## CI
 
-The workflow checks out an exact `Mrwh0/lep-protocol` commit, verifies its
+The workflow checks out the `Mrwh0/lep-protocol` release tag, verifies its
 release hashes and publishes to the runner's Maven Local only. The protocol
 commit must be available to the runner before pushing the mediator. The
 default GitHub token cannot read a different private repository.
-Update the checkout SHA, version and JAR hash together when upgrading LEP.
+Remote CI checks out the exact `0.1.0-regtest.24` protocol commit and verifies its checksums.
+
+For the optional Android buyer / Chrome seller integration, follow the
+`Isolated Android buyer` section of `docs/plans/offline-seller-regtest-plan.md`
+in the matching localplebKMP checkout. `LOCALPLEB_ANDROID_BUYER` selects an
+explicit ADB serial. The tests expect the separate `com.localpleb.shared.asyncbuyer`
+instrumentation package already installed; they never install or reset apps.
+
+### Backend settlement checks
+
+With the pinned LEP artifact installed, set `BITCOIN_BIN` to the directory
+containing `bitcoin-cli` and `bitcoind` and `NAK_BIN` to the local nak
+executable. Use the encrypted PostgreSQL test prerequisites. No phone, UI,
+active operator home or existing relay is needed.
+
+```sh
+LOCALPLEB_PG_TEST=1 LOCALPLEB_CORE_TEST=1 ./gradlew test \
+  --tests '*KeyPathRegtestTest.asyncV6*' \
+  --tests '*KeyPathRegtestTest.concurrentSellerLastSettlements' \
+  --tests '*OperatorInboxTest.liveOperatorResubscribesAfterRelayRestart' \
+  --tests '*ReputationTest*'
+```
+
+Expect eight tests with no skips. The batch interleaves two payouts and two
+agreed refunds for the same listing, reopens the encrypted mailbox, checks
+signed kind-30382 counts across a reorg, then spends the four recovered
+fee outputs to a new disconnected Core address. The live listener test
+restarts a separate loopback relay and checks delivery of a queued copy.
+These are test fixtures, not an automatic fee withdrawal or a live issuer.
+Update the checkout ref, version and JAR hash together when upgrading LEP.
+There is no Gradle switch to build against a previous protocol version.
 
 Tests use PostgreSQL on temporary Unix sockets, disconnected Bitcoin Core
 29.0 and a loopback `nak` relay. A skipped JVM test fails CI. Only the
 distribution ZIP and checksum are uploaded; CI does not deploy the service.
+
+## Storage by command
+
+- `--regtest-bot --local-relay` opens the encrypted PostgreSQL mailbox for
+  existing orders and approved catalog requests. It does not fall back to CSV or create a blank mailbox.
+- `--rehearse-catalog-v6` and the v6 dispatch commands still use separate
+  approval and checkpoint files under `regtest-bot`. PostgreSQL backups do
+  not cover these files. Back them up together with the writer stopped,
+  preserve the private relay history and protect `ESCROW_IDENTITY_FILE`.
 
 ## Operator home
 
@@ -108,6 +445,34 @@ The local relay mode requires encrypted PostgreSQL. Do not enable Screen
 logging: `review ORDER_ID refund|payout` displays private evidence. Use
 `history ORDER_ID` for references. An `award` is a real operator decision,
 not a preview. Never accept one from incoming relay text.
+
+For a v5 spend broadcast by the traders, use `settlement ORDER_ID` in the
+local console. Startup and the funding worker check missing deposits against
+both expected transaction IDs and the actual witness. Only confirmed matches
+appear. LEP regtest.12 persists `COMPLETED` or `REFUNDED` and sends encrypted
+`traders-v5` notices with the public witness signatures. These are observations,
+not signed releases, and do not affect ratings. On a reorg, a newer revision
+reports `OUTPUT_MISSING` if the deposit is still unavailable, or the observed
+funding state if it returns. Reconfirmation restores the outcome. Unknown spends,
+multiple observed deposits and missing funding records remain unclassified.
+The backwards block scan is intended only for small disconnected Regtest chains.
+
+If a queued release loses the outpoint, the mediator suspends submission,
+keeps the signed copy for identification and checks for a confirmed trader
+spend. If the original deposit becomes spendable again but the previously
+observed settlement is absent, `SETTLEMENT_HELD` permits only `/status`.
+Do not pay or sign again. A prior signature is still valid; inspect Core and
+coordinate with both traders. The mediator can recognize either transaction
+on a replacement branch without broadcasting the suspended release.
+
+For a fresh manual check, use `settlement ORDER_ID HEIGHT TXID`
+in the local console. Supply the spending transaction's block height and ID.
+The mediator needs one distinct confirmed deposit in its authenticated order
+history. It checks both transactions on disconnected Core, reconstructs the
+fee-bearing payout or eligible fee-free outcome, and checks the trader leaf
+witness. A rejection is inconclusive, not evidence of fee avoidance. Repeat
+after a reorg. This inspection does not change order status, rate either
+trader, send messages or broadcast transactions.
 
 ## Release switch
 

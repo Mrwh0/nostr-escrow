@@ -21,6 +21,12 @@ MIGRATIONS = ROOT / "scripts/migrations"
 
 
 def state_directory(home):
+    if os.environ.get("LOCALPLEB_ESCROW_CHAIN") == "testnet3":
+        if not os.environ.get("LOCALPLEB_OPERATOR_HOME"):
+            raise ValueError("Set a dedicated Testnet3 operator home")
+        return home / "testnet3-bot"
+    if os.environ.get("LOCALPLEB_ESCROW_CHAIN", "regtest") != "regtest":
+        raise ValueError("Unknown escrow chain")
     current = home / "regtest-bot"
     legacy = home / ".gradle/regtest-bot"
     if legacy.exists() and current.exists():
@@ -233,6 +239,8 @@ def main():
     target.add_argument("--system", action="store_true", help="Use system PostgreSQL via sudo -u postgres psql")
     args = parser.parse_args()
     secure = not (args.legacy or args.system or args.socket)
+    if CSV.parent.name == "testnet3-bot" and not secure:
+        parser.error("Testnet3 requires a dedicated encrypted store")
     if args.check_backup:
         if not secure:
             parser.error("--check-backup requires an encrypted archive")

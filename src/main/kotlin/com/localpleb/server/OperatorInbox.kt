@@ -1,5 +1,7 @@
 package com.localpleb.server
 
+import com.localpleb.shared.bitcoin.BitcoinNetwork
+
 import com.localpleb.shared.crypto.secp.PrivateKey
 import com.localpleb.shared.escrow.EscrowAction
 import com.localpleb.shared.escrow.EscrowCommand
@@ -15,12 +17,17 @@ import com.localpleb.shared.escrow.Resolution
 import com.localpleb.shared.escrow.SignedRelease
 import com.localpleb.shared.escrow.SigningPacket
 import com.localpleb.shared.escrow.SigningValidation
+import com.localpleb.shared.escrow.approveRefund
+import com.localpleb.shared.escrow.authorizeFulfillment
+import com.localpleb.shared.escrow.prepareMediator
 import com.localpleb.shared.escrow.initialOffer
 import com.localpleb.shared.escrow.initialValidation
 import com.localpleb.shared.escrow.proposalMessage
 import com.localpleb.shared.escrow.readPacket
+import com.localpleb.shared.escrow.refundConsentOrderId
 import com.localpleb.shared.escrow.releaseProposal
 import com.localpleb.shared.escrow.resolveDispute
+import com.localpleb.shared.escrow.verifyRefundConsent
 import com.localpleb.shared.nostr.EventFactory
 import com.localpleb.shared.nostr.models.NostrEnvelope
 import com.localpleb.shared.nostr.nip17.handleKind1059EventFull
@@ -28,6 +35,7 @@ import com.localpleb.shared.nostr.nip17.wrapMessage
 import com.localpleb.shared.nostr.verify
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
@@ -51,7 +59,8 @@ private data class Payout(
     val coin: RegtestReceipt,
     val proof: SigningValidation?,
     val notice: PayoutNotice? = null,
-    val decisionWrap: String? = null
+    val decisionWrap: String? = null,
+    val heldCoin: RegtestReceipt? = null
 )
 
 @Serializable
@@ -66,8 +75,13 @@ private data class Record(
     val validation: SigningValidation? = null,
     val firstConfirmedRevision: Long? = null,
     val payout: Payout? = null,
+    val trader: TraderSettlement? = null,
     val evidence: List<String> = emptyList(),
-    val decisions: List<String> = emptyList()
+    val decisions: List<String> = emptyList(),
+    val mediatorNonce: String? = null,
+    val mediatorPartial: String? = null,
+    val consentWrap: String? = null,
+    val consentHeight: Int? = null
 ) {
     val phase get() = action ?: when {
         unconfirmed -> EscrowPhase.UNCONFIRMED
@@ -76,13 +90,16 @@ private data class Record(
         else -> EscrowPhase.OUTPUT_MISSING
     }
 
-    val refundPending get() = phase == EscrowPhase.REFUND_REQUESTED && firstConfirmedRevision == revision - 1
+    val refundPending get() = consentWrap == null && phase == EscrowPhase.REFUND_REQUESTED &&
+        firstConfirmedRevision == revision - 1
 
     fun observed(receipt: RegtestReceipt?): Record {
         val output = receipt?.let { "${it.txid}:${it.index}" }
         val pending = receipt?.confirmations == 0
-        return if (outpoint == output && pending == unconfirmed) this
-        else Record(request, revision + 1, output, unconfirmed = pending,
+        // A reconfirmation at a new height invalidates the seller's pending consent.
+        val moved = phase == EscrowPhase.REFUND_REQUESTED && consentWrap != null && receipt?.height != consentHeight
+        return if (outpoint == output && pending == unconfirmed && !moved) this
+        else Record(request, revision + 1, output, unconfirmed = pending, mediatorNonce = mediatorNonce,
             firstConfirmedRevision = firstConfirmedRevision ?: (revision + 1).takeIf { output != null && !pending })
     }
 
@@ -94,7 +111,8 @@ private data class Record(
             EscrowAction.DISPUTE -> EscrowPhase.DISPUTED
             EscrowAction.STATUS -> return this
         }
-        return copy(revision = revision + 1, action = next, actor = author, validation = null)
+        return copy(revision = revision + 1, action = next, actor = author, validation = null,
+            consentWrap = null, consentHeight = null)
     }
 }
 
@@ -141,10 +159,14 @@ internal class OperatorInbox(
     private val localAgents: Boolean = false,
     private val settlement: ((SignedRelease, RegtestReceipt) -> Int)? = null,
     private val lookup: ((RegtestEscrow, Long) -> RegtestReceipt?)? = null,
-    private val encrypted: EncryptedOrders? = null
+    private val encrypted: EncryptedOrders? = null,
+    private val recoveryOnly: Boolean = false,
+    private val catalog: RehearsalCatalog? = null,
+    private val chain: BitcoinNetwork = BitcoinNetwork.REGTEST
 ) {
     val operator = key.xOnlyPublicKey().value.toHexString()
     val encryptedStorage get() = encrypted != null
+    private val journal by lazy { checkNotNull(encrypted).nonceJournal(file.resolveSibling("async-v6-nonces")) }
     private var state = when {
         encrypted != null -> encrypted.recover()
         Files.exists(file) -> Json.decodeFromString<Snapshot>(Files.readString(file))
@@ -154,18 +176,27 @@ internal class OperatorInbox(
     private val byId = state.events.associateByTo(mutableMapOf()) { it.id }
     val events = deliveries.asStateFlow()
     private val orders = mutableMapOf<String, OrderRequest>()
+    private var indexedEvents = 0
+    private val deposits = mutableMapOf<String, MutableMap<Pair<String, Int>, RegtestReceipt>>()
+    private var traderResults = emptyMap<String, TraderSettlement>()
     @Volatile
     var settlements: Map<String, RatedSettlement>? = null
         private set
 
     init {
+        if (catalog != null) require(network && localAgents && catalog.operator == operator && !recoveryOnly)
+        chain.requireSigning()
+        require(encrypted == null || encrypted.chain == chain)
+        if (chain != BitcoinNetwork.REGTEST) require(encryptedStorage && (catalog != null || recoveryOnly && settlement == null))
         require(state.operator == operator) { "Mailbox belongs to another operator" }
         check(byId.size == state.events.size && byId.keys.containsAll(state.pending))
         state.orders.forEach { (id, record) ->
             val wrap = byId.getValue(record.request)
             val order = OrderRequest.parse(requireNotNull(handleKind1059EventFull(wrap, key)), operator)
+            require(order.network == chain)
             require(localAgents || !order.usesAgentKeys)
             check(order.rumor.id == id)
+            check(order.asyncV6 == (record.mediatorNonce != null))
             orders[id] = order
         }
         encrypted?.verify(csvOrders())
@@ -182,7 +213,7 @@ internal class OperatorInbox(
         }
         for (record in state.orders.values) {
             val references = record.evidence + record.decisions +
-                listOfNotNull(record.nonceWrap, record.payout?.wrapId, record.payout?.decisionWrap)
+                listOfNotNull(record.nonceWrap, record.consentWrap, record.payout?.wrapId, record.payout?.decisionWrap)
             check(ids.containsAll(references))
             references.forEach { opened(it) }
         }
@@ -229,6 +260,10 @@ internal class OperatorInbox(
         }
         val rumor = requireNotNull(handleKind1059EventFull(wrap, key))
         if (localAgents && settlement != null) {
+            refundConsentOrderId(rumor)?.let {
+                acceptConsent(it, rumor, events)
+                return
+            }
             SignedRelease.parse(rumor.content)?.let {
                 acceptRelease(it, rumor, events)
                 return
@@ -252,13 +287,21 @@ internal class OperatorInbox(
             return
         }
         if (rumor.id in state.orders) return
+        require(!recoveryOnly) { "Recovery mailbox does not accept new orders" }
         require(encryptedStorage || orders.size < MAX_ORDERS)
         val order = OrderRequest.parse(rumor, operator)
+        require(order.network == chain)
+        if (catalog != null) require(catalog.accepts(order)) { "Order outside the approved catalog" }
         require(localAgents || !order.usesAgentKeys)
+        if (localAgents && order.usesAgentKeys) order.requireCurrentTerms()
         if (order.precommitted) {
             require(orders.values.none { it.keyReference == order.keyReference })
         }
-        val initial = Record(wrap.id, 1, null)
+        val nonce = if (order.asyncV6) {
+            require(catalog != null && encryptedStorage && settlement != null && lookup != null)
+            runBlocking { journal.prepareMediator(order) }
+        } else null
+        val initial = Record(wrap.id, 1, null, mediatorNonce = nonce)
         val copies = replyCopies(order, initial, null)
         commit(state.copy(events = events, orders = state.orders + (rumor.id to initial)).enqueue(copies), order)
         orders[rumor.id] = order
@@ -284,6 +327,21 @@ internal class OperatorInbox(
         commit(state.copy(events = events, orders = state.orders + (id to next)))
     }
 
+    private fun acceptConsent(id: String, rumor: NostrEnvelope, events: List<NostrEnvelope>) {
+        val order = orders[id] ?: return
+        val current = state.orders.getValue(id)
+        if (current.phase != EscrowPhase.FUNDED || current.payout != null || current.trader != null) return
+        require(order.supportsAgreedRefund && catalog?.accepts(order) == true)
+        require(current.firstConfirmedRevision == current.revision && current.mediatorPartial == null)
+        val coin = requireNotNull(requireNotNull(lookup)(order.contract(), order.order.sats))
+        require(current.observed(coin) == current)
+        order.verifyRefundConsent(coin, current.revision, rumor)
+        val next = current.advance(EscrowAction.REFUND, rumor.pubkey).copy(
+            consentWrap = events.last().id, consentHeight = coin.height)
+        val copies = replyCopies(order, next, coin)
+        commit(state.copy(events = events, orders = state.orders + (id to next)).enqueue(copies))
+    }
+
     @Synchronized
     fun caseHistory(id: String): String {
         require(localAgents && settlement != null)
@@ -301,7 +359,11 @@ internal class OperatorInbox(
             for (wrap in record.decisions) {
                 val message = opened(wrap)
                 val decision = requireNotNull(order.readReply(message).resolution)
-                val outcome = if (decision.refund) "refund" else "payout"
+                val outcome = when {
+                    decision.consentId != null -> "agreed refund ${decision.consentId}"
+                    decision.refund -> "refund"
+                    else -> "payout"
+                }
                 appendLine("Decision $outcome ${message.id} at ${message.createdAt}")
             }
             record.payout?.notice?.let { appendLine("Settlement ${it.txid}: ${it.confirmations} confirmations") }
@@ -327,9 +389,15 @@ internal class OperatorInbox(
         require(reason.isNotBlank() && reason.length <= 500 && reason.none { it.isISOControl() })
         val order = reviewed.order
         val decision = order.resolveDispute(reviewed.coin, refund, reason, token, key)
-        val next = state.orders.getValue(id).copy(revision = reviewed.revision + 1,
+        saveDecision(order, reviewed.coin, decision)
+    }
+
+    private fun saveDecision(order: OrderRequest, coin: RegtestReceipt, decision: Resolution) {
+        val id = order.rumor.id
+        val current = state.orders.getValue(id)
+        val next = current.copy(revision = current.revision + 1,
             action = EscrowPhase.RESOLVED, actor = operator)
-        val copies = replyCopies(order, next, reviewed.coin, resolution = decision)
+        val copies = replyCopies(order, next, coin, resolution = decision)
         val saved = next.copy(decisions = listOf(copies.last().id))
         commit(state.copy(orders = state.orders + (id to saved)).enqueue(copies))
     }
@@ -352,6 +420,70 @@ internal class OperatorInbox(
 
     @Synchronized
     fun findOrder(id: String) = orders[id]
+
+    // OUTPUT_MISSING clears the live outpoint. Recover it only from our own authenticated replies.
+    private fun indexDeposits() {
+        for (index in indexedEvents until state.events.size) {
+            val wrap = state.events[index]
+            if (wrap.tags.none { it.firstOrNull() == "p" && it.getOrNull(1) == operator }) continue
+            val rumor = handleKind1059EventFull(wrap, key) ?: continue
+            if (rumor.pubkey != operator) continue
+            val id = rumor.tags.singleOrNull { it.firstOrNull() == "e" }?.getOrNull(1) ?: continue
+            val order = orders[id]?.takeIf { it.precommitted } ?: continue
+            val receipt = runCatching { order.readReply(rumor).receipt }.getOrNull() ?: continue
+            if (receipt.confirmations <= 0 || receipt.testBuyer) continue
+            deposits.getOrPut(id) { mutableMapOf() }[receipt.txid to receipt.index] = receipt
+        }
+        indexedEvents = state.events.size
+    }
+
+    @Synchronized
+    fun confirmedDeposit(id: String): Pair<OrderRequest, RegtestReceipt> {
+        require(localAgents)
+        indexDeposits()
+        return orders.getValue(id) to deposits.getValue(id).values.single()
+    }
+
+    @Synchronized
+    fun traderStatus(id: String): String {
+        require(localAgents && orders.getValue(id).precommitted)
+        return traderResults[id]?.takeIf { state.orders.getValue(id).trader != null }?.display(orders.getValue(id))
+            ?: "No verified trader settlement"
+    }
+
+    private fun discoverTraderSpends(core: SettlementMonitor) {
+        if (!localAgents) return
+        val missing = synchronized(this) {
+            traderResults = emptyMap()
+            indexDeposits()
+            deposits.mapNotNull { (id, coins) ->
+                val receipt = coins.values.singleOrNull() ?: return@mapNotNull null
+                val record = state.orders.getValue(id)
+                if (record.phase != EscrowPhase.OUTPUT_MISSING && record.trader == null) return@mapNotNull null
+                id to (orders.getValue(id) to receipt)
+            }.toMap()
+        }
+        val results = core.traderSettlements(missing)
+        synchronized(this) {
+            for ((id, current) in state.orders) {
+                if (current.trader == null && current.phase != EscrowPhase.OUTPUT_MISSING) continue
+                val result = results[id]
+                // Increasing depth alone must not enqueue new NIP-17 copies every block.
+                if (current.trader?.notice?.reference == result?.notice?.reference) continue
+                val order = orders.getValue(id)
+                val phase = when (result?.notice?.refund) {
+                    true -> EscrowPhase.REFUNDED
+                    false -> EscrowPhase.COMPLETED
+                    null -> EscrowPhase.OUTPUT_MISSING
+                }
+                val next = current.copy(revision = current.revision + 1, trader = result,
+                    action = phase, actor = result?.let { operator })
+                val copies = replyCopies(order, next, result?.coin)
+                commit(state.copy(orders = state.orders + (id to next)).enqueue(copies))
+            }
+            traderResults = results
+        }
+    }
 
     @Synchronized
     fun releasePreview(id: String, receipt: RegtestReceipt?): ReleaseProposal? {
@@ -377,7 +509,8 @@ internal class OperatorInbox(
         records.map { (id, record) ->
         val wrap = byId[record.request] ?: events.single { it.id == record.request }
         val order = if (added != null && added.rumor.id == id) added else orders.getValue(id)
-        CsvOrder(order, wrap, record.revision, record.outpoint, record.phase)
+        val outpoint = record.trader?.coin?.let { "${it.txid}:${it.index}" } ?: record.outpoint
+        CsvOrder(order, wrap, record.revision, outpoint, record.phase)
     }
 
     @Synchronized
@@ -394,9 +527,14 @@ internal class OperatorInbox(
         val token = "$id:${rumor.pubkey}:${command.requestId}"
         if (token in state.processed) return
         val stored = state.orders.getValue(id)
-        if (stored.payout != null && command.type != EscrowAction.STATUS) return
-        val receipt = stored.payout?.coin ?: requireNotNull(lookup)(order.contract(), order.order.sats)
-        val current = stored.observed(receipt)
+        if ((stored.payout != null || stored.trader != null) && command.type != EscrowAction.STATUS) return
+        val receipt = when {
+            stored.trader != null -> stored.trader.coin
+            stored.phase == EscrowPhase.SETTLEMENT_HELD -> requireNotNull(stored.payout?.heldCoin)
+            stored.payout != null -> stored.payout.coin.takeUnless { stored.phase == EscrowPhase.OUTPUT_MISSING }
+            else -> requireNotNull(lookup)(order.contract(), order.order.sats)
+        }
+        val current = if (stored.trader != null || stored.payout != null) stored else stored.observed(receipt)
         val phase = current.phase
         val error = when {
             command.type == EscrowAction.STATUS -> null
@@ -458,6 +596,7 @@ internal class OperatorInbox(
             commit(state.copy(events = events, orders = state.orders + (release.orderId to queued)))
             return
         }
+        require(!release.refund || order.allowsCooperativeRefund)
         val expected = if (release.refund) EscrowPhase.REFUND_READY else EscrowPhase.FULFILLED
         require(order.precommitted && current.phase == expected && current.revision == release.revision)
         require(current.actor == order.counterparty && current.firstConfirmedRevision != null)
@@ -475,6 +614,12 @@ internal class OperatorInbox(
     private fun verifyClaim(order: OrderRequest, payout: Payout, release: SignedRelease, rumor: NostrEnvelope) {
         val approval = opened(requireNotNull(payout.decisionWrap))
         val decision = requireNotNull(order.readReply(approval).resolution)
+        val record = state.orders.getValue(order.rumor.id)
+        val consent = record.consentWrap?.let(::opened)
+        require(decision.consentId == consent?.id)
+        if (consent != null) {
+            order.verifyRefundConsent(payout.coin, requireNotNull(record.firstConfirmedRevision), consent)
+        }
         decision.verify(order, payout.coin)
         decision.verifyClaim(order, approval, rumor, release)
     }
@@ -493,11 +638,13 @@ internal class OperatorInbox(
 
     /** Do not send a saved transaction or deliver any queued replies until every order has been checked. */
     @Synchronized
-    fun reconcile(core: RegtestMonitor) {
+    fun reconcile(core: SettlementMonitor) {
+        require(core.chain == chain)
+        settlements = null
         checkRecovery()
         val cursor = core.fundingCursor()
         val receipts = mutableMapOf<String, RegtestReceipt?>()
-        val depths = mutableMapOf<String, Int>()
+        val observations = mutableMapOf<String, ReleaseObservation>()
         for ((id, order) in orders) {
             val record = state.orders.getValue(id)
             val payout = record.payout
@@ -505,7 +652,7 @@ internal class OperatorInbox(
                 receipts[id] = core.receipt(order.contract(), order.order.sats)
             } else {
                 val (release, _) = verifiedRelease(order, payout)
-                depths[id] = core.inspectRelease(release, payout.coin)
+                observations[id] = core.inspectRelease(release, payout.coin)
             }
         }
         check(core.fundingCursor() == cursor) { "Chain changed during mediator recovery; retry startup" }
@@ -513,26 +660,59 @@ internal class OperatorInbox(
             val record = state.orders.getValue(id)
             val payout = record.payout
             if (payout != null) {
-                val depth = depths.getValue(id)
-                if (depth >= 0) refreshPayout(order, record, payout, depth)
+                refreshPayout(order, record, payout, observations.getValue(id))
             } else observe(id, order, record, receipts.getValue(id))
         }
+        discoverTraderSpends(core)
     }
 
     private fun refreshPayout(
-        order: OrderRequest, current: Record, payout: Payout, observedDepth: Int? = null
+        order: OrderRequest, current: Record, payout: Payout, startup: ReleaseObservation? = null,
+        core: SettlementMonitor? = null
     ): RatedSettlement? {
         val (release, rumor) = verifiedRelease(order, payout)
-        val depth = observedDepth ?: requireNotNull(settlement)(release, payout.coin)
+        // Observe already signed regtest.20 refunds, but never submit or rate them.
+        val retiredRefund = order.asyncV6 && release.refund && !release.mediated
+        val paused = current.trader != null || current.phase == EscrowPhase.OUTPUT_MISSING || payout.heldCoin != null
+        val depth = when (val observed = startup ?: core?.inspectRelease(release, payout.coin)) {
+            is ReleaseObservation.Seen -> observed.depth
+            ReleaseObservation.Missing -> {
+                suspendPayout(order, current, payout, null)
+                return null
+            }
+            is ReleaseObservation.Unspent -> {
+                // A competing spend cannot revoke prior signatures. Only a fresh queue entry can submit.
+                if (retiredRefund || paused || payout.notice != null || !observed.eligible || observed.coin.height != payout.coin.height) {
+                    suspendPayout(order, current, payout, observed.coin)
+                    return null
+                }
+                if (startup != null) return null
+                requireNotNull(settlement)(release, payout.coin)
+            }
+            null -> if (retiredRefund || paused) return null else requireNotNull(settlement)(release, payout.coin)
+        }
         val phase = when {
             depth == 0 -> EscrowPhase.BROADCAST
             release.refund -> EscrowPhase.REFUNDED
             else -> EscrowPhase.COMPLETED
         }
-        if (current.phase != phase) updatePayout(order, current, payout, release, rumor, depth, phase)
-        if (depth <= 0 || !order.usesAgentKeys || order.order.exampleAmount) return null
+        if (current.phase != phase || current.trader != null) {
+            updatePayout(order, current, payout, release, rumor, depth, phase)
+        }
+        if (retiredRefund || depth <= 0 || !order.usesAgentKeys || order.order.exampleAmount) return null
         return RatedSettlement(order.initiator, order.counterparty, release.mediated, release.refund,
-            "${payout.coin.txid}:${payout.coin.index}")
+            "${payout.coin.txid}:${payout.coin.index}", agreedRefund = current.consentWrap != null)
+    }
+
+    private fun suspendPayout(order: OrderRequest, current: Record, payout: Payout, live: RegtestReceipt?) {
+        // Discovery below rechecks an already observed trader spend, including its block hash.
+        if (live == null && current.trader != null) return
+        val phase = if (live == null) EscrowPhase.OUTPUT_MISSING else EscrowPhase.SETTLEMENT_HELD
+        if (current.phase == phase && payout.heldCoin?.height == live?.height) return
+        val next = current.copy(revision = current.revision + 1, action = phase, trader = null,
+            actor = live?.let { operator }, validation = null, payout = payout.copy(notice = null, heldCoin = live))
+        val copies = replyCopies(order, next, live)
+        commit(state.copy(orders = state.orders + (order.rumor.id to next)).enqueue(copies))
     }
 
     private fun updatePayout(
@@ -541,7 +721,7 @@ internal class OperatorInbox(
     ) {
         val notice = PayoutNotice(release.txid, depth, rumor.id, release.refund, release.mediated)
         val next = current.copy(revision = current.revision + 1, action = phase, actor = rumor.pubkey,
-            validation = null, payout = payout.copy(notice = notice))
+            validation = null, trader = null, payout = payout.copy(notice = notice, heldCoin = null))
         val copies = replyCopies(order, next, payout.coin)
         commit(state.copy(orders = state.orders + (order.rumor.id to next)).enqueue(copies))
     }
@@ -553,6 +733,7 @@ internal class OperatorInbox(
         val stored = state.orders.getValue(id)
         if (rumor.pubkey !in order.members.take(2) || stored.payout != null) return
         if (stored.phase != EscrowPhase.FUNDED && !(stored.refundPending && incoming.refund)) return
+        require(!incoming.refund || order.allowsCooperativeRefund)
         val receipt = requireNotNull(lookup)(order.contract(), order.order.sats) ?: return
         require(stored.observed(receipt) == stored)
         val proposal = order.releaseProposal(receipt, stored.revision, incoming.refund)
@@ -575,9 +756,16 @@ internal class OperatorInbox(
         } else {
             val buyer = acceptedOffer(order, stored, proposal)
             packet.verifySeller(order, receipt, buyer)
+            val partial = if (order.asyncV6) {
+                require(catalog?.accepts(order) == true && stored.mediatorPartial == null)
+                runBlocking {
+                    journal.authorizeFulfillment(order, receipt, stored.revision, rumor,
+                        requireNotNull(stored.mediatorNonce), key)
+                }
+            } else null
             val outcome = if (packet.refund) EscrowPhase.REFUND_READY else EscrowPhase.FULFILLED
             val next = stored.copy(revision = stored.revision + 1, action = outcome,
-                actor = rumor.pubkey, validation = validation)
+                actor = rumor.pubkey, validation = validation, mediatorPartial = partial)
             val copies = replyCopies(order, next, receipt, packet.sessionId)
             commit(base.copy(orders = state.orders + (id to next)).enqueue(copies))
         }
@@ -608,12 +796,13 @@ internal class OperatorInbox(
         val quote = order.contract().quote(id, order.order.sats)
         val phase = record.phase
         val signed = order.usesAgentKeys && phase == EscrowPhase.FUNDED
+        val mayConsent = signed && order.supportsAgreedRefund && record.firstConfirmedRevision == record.revision
         val actions = phase.actions().filterNot {
             (signed && it == EscrowAction.FULFILLED) ||
-                (order.precommitted && phase != EscrowPhase.REFUND_READY && it == EscrowAction.REFUND)
+                (order.precommitted && !mayConsent && phase != EscrowPhase.REFUND_READY && it == EscrowAction.REFUND)
         }
         val details = if (localAgents) EscrowState(
-            phase, record.actor, requestId, error, actions, "LEP-01", "regtest", 1,
+            phase, record.actor, requestId, error, actions, "LEP-01", order.network.id, 1,
             roleCommands = true, signedFulfillment = signed
         ) else null
         val settlement = when {
@@ -627,7 +816,12 @@ internal class OperatorInbox(
         }
         val validation = record.validation ?: settlement?.let { order.initialValidation(it) }
         val message = order.reply(OrderUpdate(record.revision, quote, receipt, details,
-            validation = validation, settlement = settlement, payout = record.payout?.notice, resolution = resolution))
+            validation = validation, settlement = settlement, payout = record.trader?.notice ?: record.payout?.notice,
+            resolution = resolution, mediatorNonce = record.mediatorNonce,
+            mediatorPartial = record.mediatorPartial.takeIf {
+                phase == EscrowPhase.FULFILLED || phase == EscrowPhase.REFUND_READY
+            }))
+        if (record.trader != null) order.readReply(message)
         val copies = recipients.map { wrapMessage(key, message, it) }
         if (order.externalFunding || record.validation != null) return copies
         if (error != null || receipt == null || phase !in setOf(
@@ -643,10 +837,25 @@ internal class OperatorInbox(
         if (next != current) {
             val copies = replyCopies(order, next, receipt)
             commit(state.copy(orders = state.orders + (id to next)).enqueue(copies))
+        } else if (next.phase == EscrowPhase.REFUND_REQUESTED && next.consentWrap != null &&
+            receipt != null && receipt.confirmations >= order.contract().disputeBlocks && !recoveryOnly) {
+            // Consent is durable before signing. Reopen the original seal, never infer agreement from state alone.
+            val consent = opened(next.consentWrap)
+            val decision = order.approveRefund(receipt, requireNotNull(next.firstConfirmedRevision), consent, key)
+            saveDecision(order, receipt, decision)
         }
     }
 
-    fun refresh(lookup: (RegtestEscrow, Long) -> RegtestReceipt?) {
+    fun refresh(core: SettlementMonitor) {
+        require(core.chain == chain)
+        synchronized(this) { traderResults = emptyMap() }
+        refreshOrders(core::receipt, core)
+        discoverTraderSpends(core)
+    }
+
+    fun refresh(lookup: (RegtestEscrow, Long) -> RegtestReceipt?) = refreshOrders(lookup, null)
+
+    private fun refreshOrders(lookup: (RegtestEscrow, Long) -> RegtestReceipt?, core: SettlementMonitor?) {
         settlements = null
         val confirmed = mutableMapOf<String, RatedSettlement>()
         val pending = synchronized(this) { orders.toMap() }
@@ -657,7 +866,7 @@ internal class OperatorInbox(
                 if (current.payout != null) {
                     // A rejected spend must not stall unrelated orders. Retry on the next worker tick.
                     try {
-                        refreshPayout(order, current, current.payout)?.let { confirmed[id] = it }
+                        refreshPayout(order, current, current.payout, core = core)?.let { confirmed[id] = it }
                     } catch (failure: Exception) {
                         payoutFailure = failure
                     }

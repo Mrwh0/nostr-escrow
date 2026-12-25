@@ -28,7 +28,10 @@ private const val MAX_REQUEST_BYTES = 1024
 private const val PORT = 8787
 
 fun main(args: Array<String>) {
-    if (args.size == 2 && args[0] == "--regtest-operator-id") {
+    if (args.contentEquals(arrayOf("--check-testnet3"))) {
+        val (tip, height) = TestnetMonitor().fundingCursor()
+        println("Blockstream Testnet3 height=$height tip=$tip")
+    } else if (args.size == 2 && args[0] == "--regtest-operator-id") {
         val key = readIdentity(Path.of(args[1]))
         try {
             println(key.xOnlyPublicKey().value.toHexString())
@@ -37,6 +40,27 @@ fun main(args: Array<String>) {
         }
     } else if (args.size == 2 && args[0] == "--check-regtest-backup") {
         checkRecoveredOperator(Path.of(args[1]))
+    } else if (args.size == 3 && args[0] == "--ratings-regtest-v6") {
+        v6Ratings(Path.of(args[1]), args[2].toInt(), publish = false)
+    } else if (args.size in 3..4 && args[0] == "--publish-ratings-regtest-v6") {
+        v6Ratings(Path.of(args[1]), args[2].toInt(), publish = true, marketPort = args.getOrNull(3)?.toInt() ?: 7777)
+    } else if (args.size == 3 && args[0] == "--dispatch-regtest-v6") {
+        dispatchRegtestV6(Path.of(args[1]), args[2].toInt())
+    } else if (args.firstOrNull() == "--cancel-regtest-v6" && args.size == 5) {
+        dispatchRegtestV6(Path.of(args[1]), args[2].toInt(), reviewChatPort = args[3].toInt(), cancelTxid = args[4])
+    } else if (args.firstOrNull() == "--award-dispute-v6" && args.size == 7) {
+        require(args[4] in setOf("refund", "payout"))
+        dispatchRegtestV6(Path.of(args[1]), args[2].toInt(), reviewChatPort = args[3].toInt(),
+            decision = AwardDecision(args[4] == "refund", args[5], args[6]))
+    } else if (args.firstOrNull() == "--review-dispute-v6" && args.size in 3..4) {
+        dispatchRegtestV6(Path.of(args[1]), args[2].toInt(), reviewChatPort = args.getOrNull(3)?.toInt() ?: 7777)
+    } else if (args.size == 3 && args[0] == "--rehearse-catalog-v6") {
+        dispatchRegtestV6(Path.of(args[1]), args[2].toInt(), catalog = true)
+    } else if (args.size == 3 && args[0] == "--sync-regtest-v6") {
+        dispatchRegtestV6(Path.of(args[1]), args[2].toInt(), discover = true)
+    } else if (args.contentEquals(arrayOf("--testnet3-bot", "--local-relay"))) {
+        useLocalTestRelay()
+        startTestnet3Bot()
     } else if (args.contentEquals(arrayOf("--regtest-bot", "--local-relay"))) {
         useLocalTestRelay()
         startRegtestBot(network = true, local = true)

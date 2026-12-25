@@ -9,8 +9,8 @@ plugins {
 kotlin { jvmToolchain(21) }
 application { mainClass.set("com.localpleb.server.ApplicationKt") }
 
-val lepVersion = "0.1.0-regtest.2"
-val lepHash = "12c26e40485a004c1fe57ae3d786ad9c1c242bca59e2de746e7b452b7f5706f7"
+val lepVersion = "0.1.0-regtest.24"
+val lepHash = "c71ae7fa72ddcacc9507e6889e555734662f64d047b14fce82f223e0c0bda013"
 
 dependencies {
     implementation("org.localpleb:lep-protocol-jvm:$lepVersion")
@@ -44,6 +44,10 @@ tasks.named("compileKotlin") { dependsOn(verifyLep) }
 
 tasks.processResources { from("scripts/merge_orders.sql") }
 tasks.test {
+    val browserClient = providers.environmentVariable("LOCALPLEB_WASM_CLIENT").orElse("")
+    inputs.property("wasmClient", browserClient)
+    outputs.upToDateWhen { browserClient.get().isEmpty() }
+    systemProperty("localpleb.testClasspath", classpath.asPath)
     for (name in listOf("LOCALPLEB_PG_TEST", "LOCALPLEB_CORE_TEST", "BITCOIN_BIN", "NAK_BIN")) {
         inputs.property(name, providers.environmentVariable(name).orElse(""))
     }
