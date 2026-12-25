@@ -54,6 +54,23 @@ internal fun stateDirectory(home: Path): Path {
     return if (Files.exists(legacy)) legacy else current
 }
 
+internal fun startTestnet3Bot() {
+    require(System.getenv("LOCALPLEB_ESCROW_CHAIN") == "testnet3")
+    require(!System.getenv("LOCALPLEB_OPERATOR_HOME").isNullOrBlank())
+    val directory = operatorHome.resolve("testnet3-bot")
+    require(!Files.exists(stateDirectory(operatorHome)))
+    withOperatorLock(directory) {
+        val monitor = TestnetMonitor()
+        val inbox = loadOperator(directory, "local-relay", monitor)
+        inbox.reconcile(monitor)
+        inbox.disputeConsole(monitor)
+        embeddedServer(CIO, host = "127.0.0.1", port = 8789) {
+            nostrWorkers(inbox)
+            fundingWorker(inbox, monitor)
+        }.start(wait = true)
+    }
+}
+
 internal fun startRegtestBot(network: Boolean, local: Boolean = false) {
     val directory = stateDirectory(operatorHome)
     if (local) withOperatorLock(directory) { runBot(directory, network, local) }
@@ -82,7 +99,7 @@ private fun runBot(directory: Path, network: Boolean, local: Boolean) {
     }
     val inbox = loadOperator(directory, mode, core)
     if (inbox.encryptedStorage) inbox.reconcile(core)
-    if (local) inbox.disputeConsole()
+    if (local) inbox.disputeConsole(core)
     embeddedServer(CIO, host = "127.0.0.1", port = BOT_PORT) {
         escrowRoutes("$mode-regtest")
         if (network) nostrWorkers(inbox) else operatorRelay(inbox)

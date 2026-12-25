@@ -134,14 +134,15 @@ if __name__ == "__main__":
         initialize(Path(sys.argv[2]), sys.argv[3])
     elif len(sys.argv) == 3 and sys.argv[1] == "stop":
         manage_cluster("stop", Path(sys.argv[2]), True)
-    elif len(sys.argv) == 3 and sys.argv[1] == "verify":
+    elif len(sys.argv) == 3 and sys.argv[1] in ("verify", "verify-refund"):
         path = Path(sys.argv[2])
+        expected = "REFUNDED" if sys.argv[1] == "verify-refund" else "COMPLETED"
         with closing(connect(path)) as connection, connection.cursor() as cursor:
             vault = Vault(path / ".env")
             head = read(cursor)
             raw, records = vault.decode(head)
-            if len(records) != 1 or records[0].split(",")[1] != "COMPLETED":
-                sys.exit("Expected one confirmed encrypted payout")
+            if len(records) != 1 or records[0].split(",")[1] != expected:
+                sys.exit(f"Expected one encrypted order in state {expected}")
             if len(head["journal"]) < 4:
                 sys.exit("Missing incremental writes")
             try:

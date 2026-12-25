@@ -1,12 +1,18 @@
 package com.localpleb.server
 
+import com.localpleb.shared.bitcoin.BitcoinNetwork
+
+import com.localpleb.shared.escrow.NonceJournal
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.json.Json
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.TimeUnit
@@ -40,7 +46,9 @@ private fun privateBytes(path: Path): ByteArray {
 }
 
 /** The socket contains ciphertext only. Key files are never passed to psql. */
-internal class EncryptedOrders(private val socket: Path, private val keys: Path) {
+internal class EncryptedOrders(
+    private val socket: Path, private val keys: Path, val chain: BitcoinNetwork = BitcoinNetwork.REGTEST
+) {
     private val random = SecureRandom()
     private val loaded = Json.decodeFromString<SealedSnapshot>(query(READ_SNAPSHOT))
     private val base = loaded.checkpoint ?: loaded.generation
@@ -78,7 +86,7 @@ internal class EncryptedOrders(private val socket: Path, private val keys: Path)
     }
 
     private fun key(name: String): ByteArray {
-        val variable = "LOCALPLEB_REGTEST_" + name.uppercase().replace('-', '_')
+        val variable = "LOCALPLEB_${chain.id.uppercase()}_" + name.uppercase().replace('-', '_')
         val entry = Regex("""^\s*(?:export\s+)?$variable\s*=""")
         val line = privateBytes(keys).decodeToString().lineSequence().single { entry.containsMatchIn(it) }
         require(line.matches(Regex("$variable=[0-9a-f]{64}"))) { "Invalid operator key entry" }
@@ -93,7 +101,7 @@ internal class EncryptedOrders(private val socket: Path, private val keys: Path)
     private fun cipher(mode: Int, key: ByteArray, nonce: ByteArray, context: String) =
         Cipher.getInstance("AES/GCM/NoPadding").apply {
             init(mode, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
-            updateAAD("localpleb:regtest:$context".encodeToByteArray())
+            updateAAD("localpleb:${chain.id}:$context".encodeToByteArray())
         }
 
     private fun open(context: String, encoded: String, key: ByteArray = dataKey): String {
@@ -109,6 +117,45 @@ internal class EncryptedOrders(private val socket: Path, private val keys: Path)
     }
 
     fun identity() = open("identity", privateBytes(socket.resolve("operator.enc")).decodeToString(), key("identity"))
+
+    /** Never include one-use signing material in a restorable database checkpoint. */
+    fun nonceJournal(directory: Path): NonceJournal = object : NonceJournal {
+        private val owner = PosixFilePermissions.fromString("rwx------")
+        private val mode = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
+
+        init {
+            Files.createDirectories(directory, PosixFilePermissions.asFileAttribute(owner))
+            require(Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS) && Files.getPosixFilePermissions(directory) == owner)
+        }
+
+        private fun sync() = FileChannel.open(directory).use { it.force(true) }
+
+        override suspend fun insert(binding: String, seed: ByteArray) {
+            val id = lookup("async-v6:$binding")
+            check(Files.notExists(directory.resolve("$id.used")))
+            val iv = ByteArray(12).also(random::nextBytes)
+            val payload = iv + cipher(Cipher.ENCRYPT_MODE, dataKey, iv, "nonce:$version:$id").doFinal(seed)
+            val path = Files.createFile(directory.resolve(id), mode)
+            Files.writeString(path, "$version:${Base64.getEncoder().encodeToString(payload)}",
+                StandardOpenOption.WRITE, StandardOpenOption.SYNC, LinkOption.NOFOLLOW_LINKS)
+            sync()
+        }
+
+        override suspend fun take(binding: String): ByteArray {
+            val id = lookup("async-v6:$binding")
+            val path = directory.resolve(id)
+            val encoded = privateBytes(path).decodeToString()
+            val epoch = encoded.substringBefore(':').toInt()
+            val bytes = Base64.getDecoder().decode(encoded.substringAfter(':'))
+            // Exclusive creation also fences a second process and a restored stale SQL snapshot.
+            Files.createFile(directory.resolve("$id.used"), mode)
+            sync()
+            Files.delete(path)
+            sync()
+            return cipher(Cipher.DECRYPT_MODE, key("data-$epoch"), bytes.copyOf(12), "nonce:$epoch:$id")
+                .doFinal(bytes, 12, bytes.size - 12)
+        }
+    }
 
     fun mailbox() = open("$version:$base:mailbox", loaded.payload)
 
@@ -134,6 +181,7 @@ internal class EncryptedOrders(private val socket: Path, private val keys: Path)
     }
 
     fun commit(delta: String, orders: List<CsvOrder>) {
+        require(orders.all { it.request.network == chain })
         val next = ByteArray(16).also(random::nextBytes).toHexString()
         val rows = orders.map {
             val id = lookup(it.request.rumor.id)

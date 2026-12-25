@@ -58,6 +58,10 @@ def unseal(key, context, encoded):
     return AESGCM(key).decrypt(value[:12], value[12:], context.encode())
 
 
+CHAIN = os.environ.get("LOCALPLEB_ESCROW_CHAIN", "regtest")
+require(CHAIN in ("regtest", "testnet3"))
+
+
 class Vault:
     def __init__(self, env):
         self.env = env
@@ -65,7 +69,7 @@ class Vault:
     @staticmethod
     def variable(name):
         require(re.fullmatch(r"lookup|identity|data-[1-9][0-9]*", name))
-        return "LOCALPLEB_REGTEST_" + name.upper().replace("-", "_")
+        return f"LOCALPLEB_{CHAIN.upper()}_" + name.upper().replace("-", "_")
 
     def add_keys(self, additions):
         # Preserve unrelated dotenv entries byte for byte. Never execute or export the file.
@@ -113,7 +117,7 @@ class Vault:
 
     def encode(self, mailbox, rows, version):
         generation = secrets.token_hex(16)
-        context = f"localpleb:regtest:{version}:{generation}"
+        context = f"localpleb:{CHAIN}:{version}:{generation}"
         key = self.key(f"data-{version}")
         lookup_key = self.key("lookup")
         orders = []
@@ -132,7 +136,7 @@ class Vault:
         version = int(snapshot["version"])
         key = self.key(f"data-{version}")
         lookup_key = self.key("lookup")
-        prefix = f"localpleb:regtest:{version}:"
+        prefix = f"localpleb:{CHAIN}:{version}:"
         base = snapshot.get("checkpoint") or snapshot["generation"]
         mailbox = unseal(key, prefix + base + ":mailbox", snapshot["payload"])
         state = json.loads(mailbox)
@@ -160,7 +164,7 @@ class Vault:
             context = prefix + (item.get("sealed_at") or base)
             row = unseal(key, f"{context}:order:{lookup}:{revision}", item["payload"]).decode()
             fields = row.split(",")
-            require(len(fields) == 21 and fields[5] == "regtest")
+            require(len(fields) == 21 and fields[5] == CHAIN)
             order_id = fields[0]
             require(order_id not in rows and hmac.compare_digest(
                 hmac.digest(lookup_key, order_id.encode(), "sha256").hex(), lookup))
@@ -214,25 +218,25 @@ def backup(vault, data, identity, path):
     mailbox, rows = vault.decode(data)
     if data.get("journal"):
         data = vault.encode(mailbox, rows, version)
-    unseal(vault.key("identity"), "localpleb:regtest:identity", identity)
+    unseal(vault.key("identity"), f"localpleb:{CHAIN}:identity", identity)
     plain = json.dumps(dict(snapshot=data, identity=identity)).encode()
-    blob = seal(vault.key(f"data-{version}"), f"localpleb:regtest:backup:{version}", plain)
+    blob = seal(vault.key(f"data-{version}"), f"localpleb:{CHAIN}:backup:{version}", plain)
     create(path, json.dumps(dict(version=version, payload=blob)).encode())
 
 
 def restore(vault, path):
     archive = json.loads(private(path))
     version = int(archive["version"])
-    data = json.loads(unseal(vault.key(f"data-{version}"), f"localpleb:regtest:backup:{version}",
+    data = json.loads(unseal(vault.key(f"data-{version}"), f"localpleb:{CHAIN}:backup:{version}",
                              archive["payload"]))
     require(data["snapshot"]["version"] == version)
     vault.decode(data["snapshot"])
-    unseal(vault.key("identity"), "localpleb:regtest:identity", data["identity"])
+    unseal(vault.key("identity"), f"localpleb:{CHAIN}:identity", data["identity"])
     return data
 
 
 def identity_file(vault, path, value=None, source=None):
-    context = "localpleb:regtest:identity"
+    context = f"localpleb:{CHAIN}:identity"
     key = vault.key("identity")
     if not path.exists():
         if source is not None:
@@ -258,7 +262,7 @@ def run(args, socket, keys, csv_reader):
     with closing(psycopg2.connect(**options)) as conn, conn, conn.cursor() as cur:
         if args.show:
             cur.execute("SELECT reference, revision, key_version FROM localpleb.order_summary ORDER BY reference")
-            print("Encrypted regtest orders | reference    revision    key version")
+            print(f"Encrypted {CHAIN} orders | reference    revision    key version")
             for reference, revision, version in cur:
                 print(f"{reference}  {revision:>8}  {version:>13}")
             return

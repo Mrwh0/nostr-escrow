@@ -1,7 +1,6 @@
 package com.localpleb.server
 
 import com.localpleb.shared.crypto.util.sha256
-import com.localpleb.shared.escrow.MEDIATION_FEE
 import com.localpleb.shared.escrow.OrderRequest
 import com.localpleb.shared.escrow.RegtestReceipt
 import com.localpleb.shared.nostr.models.NostrEnvelope
@@ -40,8 +39,7 @@ internal class CaseReview(
         put("FirstEligibleHeight", coin.height.toLong() + contract.disputeBlocks)
         put("Outcome", if (refund) "refund" else "payout")
         put("Destination", if (refund) addresses.refund else addresses.payout)
-        put("AmountSat", order.order.sats - MEDIATION_FEE)
-        put("FeeSat", MEDIATION_FEE)
+        putAwardFees(order, refund)
     }
     val token = sha256((terms.toString() + evidence.joinToString { it.id }).encodeToByteArray()).toHexString()
 
@@ -60,19 +58,24 @@ internal class CaseReview(
 }
 
 /** Local operator TTY only. Never interpret relay text as an operator decision. */
-internal fun OperatorInbox.disputeConsole() {
+internal fun OperatorInbox.disputeConsole(core: SettlementMonitor) {
     val tty = System.console() ?: return
     thread(name = "regtest-disputes", isDaemon = true) {
         while (true) {
             val line = tty.readLine() ?: break
-            val result = runCatching { disputeCommand(line) }
+            val result = runCatching { disputeCommand(line, core) }
             tty.printf("%s%n", result.getOrDefault("Rejected. Check order, evidence, token, maturity and decision."))
         }
     }
 }
 
-internal fun OperatorInbox.disputeCommand(line: String): String {
+internal fun OperatorInbox.disputeCommand(line: String, core: SettlementMonitor? = null): String {
     val parts = line.trim().split(Regex("\\s+"), limit = 5)
+    if (parts.size == 2 && parts.first() == "settlement") return traderStatus(parts[1])
+    if (parts.size == 4 && parts.first() == "settlement") {
+        val (order, receipt) = confirmedDeposit(parts[1])
+        return requireNotNull(core).inspectTraderSpend(order, receipt, parts[2].toInt(), parts[3])
+    }
     if (parts.size == 2 && parts.first() == "history") return caseHistory(parts[1])
     require(parts.size >= 3 && parts[2] in setOf("refund", "payout"))
     val refund = parts[2] == "refund"

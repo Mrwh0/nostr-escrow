@@ -3,6 +3,8 @@ package com.localpleb.server
 import com.localpleb.shared.crypto.generateRandomKeyPair
 import com.localpleb.shared.crypto.secp.PrivateKey
 import com.localpleb.shared.crypto.signHashSchnorr
+import com.localpleb.shared.crypto.util.sha256
+import com.localpleb.shared.data.repository.NostrRelayRepositoryImpl
 import com.localpleb.shared.domain.repository.NostrRelayRepository
 import com.localpleb.shared.escrow.EscrowAction
 import com.localpleb.shared.escrow.EscrowCommand
@@ -10,6 +12,7 @@ import com.localpleb.shared.escrow.EscrowPhase
 import com.localpleb.shared.escrow.NonceJournal
 import com.localpleb.shared.escrow.OrderRequest
 import com.localpleb.shared.escrow.OrderUpdate
+import com.localpleb.shared.escrow.PreauthorizedEscrow
 import com.localpleb.shared.escrow.RegtestQuote
 import com.localpleb.shared.escrow.RegtestReceipt
 import com.localpleb.shared.escrow.initiate
@@ -17,13 +20,18 @@ import com.localpleb.shared.escrow.prepare
 import com.localpleb.shared.escrow.readRelease
 import com.localpleb.shared.escrow.signFulfillment
 import com.localpleb.shared.nostr.EventFactory
+import com.localpleb.shared.nostr.NostrDataSource
+import com.localpleb.shared.nostr.models.EoseMessage
 import com.localpleb.shared.nostr.models.EventMessage
 import com.localpleb.shared.nostr.models.Filter
 import com.localpleb.shared.nostr.models.NostrEnvelope
 import com.localpleb.shared.nostr.models.PublicationResult
 import com.localpleb.shared.nostr.models.PublicationStatus
+import com.localpleb.shared.nostr.nip17.CHAT_MESSAGE
 import com.localpleb.shared.nostr.nip17.handleKind1059EventFull
 import com.localpleb.shared.nostr.nip17.wrapMessage
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsText
@@ -36,13 +44,20 @@ import io.ktor.websocket.send
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assume.assumeTrue
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
@@ -65,6 +80,43 @@ class OperatorInboxTest {
     private val request = OrderRequest.create(buyer.pub(), operator.pub(), listing)
     private val path = Files.createTempDirectory("localpleb-inbox-").also { it.toFile().deleteOnExit() }
         .resolve("mailbox.json").also { it.toFile().deleteOnExit() }
+
+    @Test
+    fun rehearsalAcceptsOnlyThePinnedBuyerAndExactLocalListing() {
+        val policy = RehearsalCatalog(buyer.pub(), seller.pub(), operator.pub(), listOf(listing))
+        val salt = "ab".repeat(32)
+        fun invite(price: Long = 2400, title: String = request.title, product: String = listing.id): NostrEnvelope {
+            val input = "LocalPleb/v6/$salt/$product/$title"
+            val terms = PreauthorizedEscrow(sha256(input.encodeToByteArray()).toHexString(),
+                buyer.pub(), seller.pub(), operator.pub(), price, false, 308)
+            val text = "Regtest escrow: $price sats\n$title\n\n" +
+                "Payout: ${terms.net} sats. Mediator: ${terms.serviceSat} sats. Mining: 308 sats."
+            return EventFactory.createUnsignedEvent(buyer.pub(), CHAT_MESSAGE, text, {
+                terms.members.forEach { p(it) }
+                e(terms.id)
+                raw("localpleb-v6-terms", "$salt:$price:$product:$title")
+            })
+        }
+        val message = invite()
+        val sealed = wrapMessage(buyer, message, operator.pub())
+        val opened = assertNotNull(handleKind1059EventFull(sealed, operator))
+        assertEquals(2400L, policy.approved(opened)?.sats)
+        assertEquals(null, policy.approved(invite(price = 2500)))
+        assertEquals(null, policy.approved(invite(title = "Different terms")))
+        assertEquals(null, policy.approved(invite(product = "ff".repeat(32))))
+        assertEquals(null, policy.approved(message.copy(pubkey = seller.pub())))
+        assertFails { policy.copy(listings = listOf(listing.copy(content = "{}"))) }
+    }
+
+    @Test
+    fun recoveryMailboxDoesNotAdmitNewInvitations() {
+        val inbox = OperatorInbox(operator, path, network = true, localAgents = true, recoveryOnly = true)
+        val invitation = wrapMessage(buyer, request.rumor, operator.pub())
+        assertFails { inbox.accept(invitation) }
+        inbox.replayHistory(listOf(invitation))
+        assertTrue(inbox.csvOrders().isEmpty())
+        assertTrue(inbox.outbox().isEmpty())
+    }
 
     @Test
     fun localOperatorExcludesPythonMaintenanceUntilExit() {
@@ -336,12 +388,23 @@ class OperatorInboxTest {
         assertEquals(signed.id, update.validation?.reference)
     }
 
-    private fun newPrecommittedOrder(): OrderRequest {
+    @Test
+    fun directOrdersRequireExplicitCatalogLimit() {
+        val catalog = RehearsalCatalog(buyer.pub(), seller.pub(), operator.pub(), listOf(listing))
+        val order = newPrecommittedOrder(OrderRequest.direct(buyer.pub(), seller.pub(), operator.pub(), 7500, "Delivery"))
+        assertTrue(!catalog.accepts(order))
+        assertTrue(!catalog.copy(directLimitSat = 7499).accepts(order))
+        assertTrue(catalog.copy(directLimitSat = 7500).accepts(order))
+    }
+
+    private fun newPrecommittedOrder(
+        draft: OrderRequest = OrderRequest.create(buyer.pub(), operator.pub(), listing, true)
+    ): OrderRequest {
         val journal = object : NonceJournal {
             override suspend fun insert(binding: String, seed: ByteArray) = Unit
             override suspend fun take(binding: String): ByteArray = error("No initiator signature")
         }
-        return runBlocking { journal.initiate(OrderRequest.create(buyer.pub(), operator.pub(), listing, true)) }
+        return runBlocking { journal.initiate(draft) }
     }
 
     @Test
@@ -591,6 +654,81 @@ class OperatorInboxTest {
         mailbox.replayHistory(listOf(original.copy(sig = null), original, original))
         assertEquals(1, mailbox.csvOrders().size)
         assertEquals(3, mailbox.outbox().size)
+    }
+
+    @Test
+    fun liveOperatorResubscribesAfterRelayRestart() = runBlocking {
+        val nak = System.getenv("NAK_BIN")
+        assumeTrue(!nak.isNullOrBlank())
+        PrivateV6Relay(requireNotNull(nak)).use { server ->
+            server.seed(emptyList())
+            val transport = NostrRelayRepositoryImpl(NostrDataSource(HttpClient(CIO) { install(WebSockets) }))
+            val endpoint = "wss://inbox.example"
+            val subscriptions = Channel<Unit>(Channel.UNLIMITED)
+            // Route the signed test endpoint to a random loopback port, never the developer's relay.
+            val relay = object : NostrRelayRepository by transport {
+                override suspend fun fetchPage(relay: String, filter: Filter): List<NostrEnvelope>? {
+                    assertEquals(endpoint, relay)
+                    return transport.fetchPage(server.url, filter)
+                }
+                override suspend fun fetchEventsTillEose(
+                    relayUrls: List<String>, filters: List<Filter>, timeoutMs: Long, frameTimeoutMs: Long?
+                ) = transport.fetchEventsTillEose(listOf(server.url), filters, timeoutMs, frameTimeoutMs)
+                override suspend fun subscribeToEvents(relayUrls: List<String>, filters: List<Filter>) =
+                    transport.subscribeToEvents(listOf(server.url), filters).onEach {
+                        if (it is EoseMessage) subscriptions.send(Unit)
+                    }
+                override suspend fun publishEventWithStatus(
+                    relayUrls: List<String>, event: NostrEnvelope, timeoutMs: Long
+                ): Map<String, PublicationResult> {
+                    assertEquals(listOf(endpoint), relayUrls)
+                    return mapOf(endpoint to transport.publishEventWithStatus(listOf(server.url), event, timeoutMs)
+                        .getValue(server.url))
+                }
+            }
+            suspend fun announce(key: PrivateKey) {
+                val signed = EventFactory.createSignedEvent(key.pub(), 10050, "", { raw("relay", endpoint) }) {
+                    signHashSchnorr(it, key)
+                }
+                assertTrue(transport.publishEvent(listOf(server.url), signed).getValue(server.url))
+            }
+            val inbox = OperatorInbox(operator, path, network = true, localAgents = true, lookup = { _, _ -> null })
+            val bot = NostrOperator(inbox, relay, listOf(endpoint))
+            val listener = launch {
+                announce(operator)
+                bot.listen()
+            }
+            try {
+                withTimeout(30_000) {
+                    subscriptions.receive()
+                    val init = wrapMessage(buyer, request.rumor, operator.pub())
+                    server.publish(init)
+                    inbox.events.first { inbox.findOrder(request.rumor.id) != null }
+                    val pending = inbox.outbox()
+                    assertEquals(3, pending.size)
+                    val copy = pending.single { it.tags.single()[1] == seller.pub() }
+                    server.disconnect()
+                    assertFalse(runCatching { bot.deliver(copy) }.getOrDefault(false))
+                    assertEquals(pending, inbox.outbox())
+                    server.reconnect()
+                    announce(seller)
+                    subscriptions.receive()
+                    server.publish(init)
+                    val status = EscrowCommand.create(EscrowAction.STATUS, request.rumor.id, 1)
+                    val query = wrapMessage(buyer, status.message(buyer.pub(), operator.pub()), operator.pub())
+                    server.publish(query)
+                    inbox.events.first { inbox.contains(query.id) }
+                    assertEquals(1, inbox.csvOrders().size)
+                    assertTrue(bot.deliver(copy))
+                    assertEquals(copy.id, server.receive(seller.pub(), copy.id).id)
+                    assertEquals(3, inbox.outbox().size)
+                    assertEquals(pending - copy, inbox.outbox().filter { it in pending })
+                }
+            } finally {
+                listener.cancelAndJoin()
+                transport.close()
+            }
+        }
     }
 
     @Test

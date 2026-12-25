@@ -1,5 +1,7 @@
 package com.localpleb.server
 
+import com.localpleb.shared.bitcoin.BitcoinNetwork
+
 import com.localpleb.shared.crypto.decodeBech32
 import com.localpleb.shared.crypto.encodeNostrBech32
 import com.localpleb.shared.crypto.secp.PrivateKey
@@ -46,11 +48,16 @@ internal fun parseIdentity(text: String): PrivateKey {
 
 /** Recovery rehearsal only: never construct a Core client or launch relay workers. */
 internal fun checkRecoveredOperator(socket: Path) {
-    val store = EncryptedOrders(socket.toAbsolutePath(), operatorHome.resolve(".env"))
+    val chain = when (System.getenv("LOCALPLEB_ESCROW_CHAIN") ?: "regtest") {
+        "regtest" -> BitcoinNetwork.REGTEST
+        "testnet3" -> BitcoinNetwork.TESTNET3
+        else -> error("Unknown escrow chain")
+    }
+    val store = EncryptedOrders(socket.toAbsolutePath(), operatorHome.resolve(".env"), chain)
     val key = parseIdentity(store.identity())
     try {
         val inbox = OperatorInbox(key, socket.resolve("unused.json"), network = true,
-            localAgents = true, encrypted = store)
+            localAgents = true, encrypted = store, chain = chain, recoveryOnly = true)
         inbox.checkRecovery()
         println("Mediator reopened ${inbox.csvOrders().size} orders and ${inbox.events.value.size} signed events; " +
             "${inbox.outbox().size} deliveries pending.")
@@ -59,16 +66,20 @@ internal fun checkRecoveredOperator(socket: Path) {
     }
 }
 
-internal fun loadOperator(directory: Path, mode: String, core: RegtestMonitor): OperatorInbox {
+internal fun loadOperator(directory: Path, mode: String, core: SettlementMonitor): OperatorInbox {
     val secure = directory.resolve("secure-pg")
     val encrypted = if (mode == "local-relay") {
-        EncryptedOrders(secure.toAbsolutePath(), operatorHome.resolve(".env"))
+        EncryptedOrders(secure.toAbsolutePath(), operatorHome.resolve(".env"), core.chain)
     } else null
     val key = if (encrypted != null) parseIdentity(encrypted.identity())
         else readIdentity(Path.of(requireNotNull(System.getenv("ESCROW_IDENTITY_FILE")) { "Set ESCROW_IDENTITY_FILE" }))
     val mailbox = if (mode == "isolated") "mailbox.json" else "$mode-mailbox.json"
+    val catalog = if (encrypted != null) System.getenv("LOCALPLEB_${core.chain.id.uppercase()}_CATALOG")?.let {
+        Json.decodeFromString<RehearsalCatalog>(Files.readString(Path.of(it)))
+    } else null
     return OperatorInbox(key, directory.resolve(mailbox), mode != "isolated",
-        localAgents = mode == "local-relay", settlement = core::settle, lookup = core::receipt, encrypted = encrypted)
+        localAgents = mode == "local-relay", settlement = core::settle, lookup = core::receipt, encrypted = encrypted,
+        recoveryOnly = mode == "local-relay" && catalog == null, catalog = catalog, chain = core.chain)
 }
 
 internal fun Application.orderSnapshotWorker(inbox: OperatorInbox, directory: Path) {
@@ -96,7 +107,7 @@ internal fun Application.orderSnapshotWorker(inbox: OperatorInbox, directory: Pa
     }
 }
 
-internal fun Application.fundingWorker(inbox: OperatorInbox, core: RegtestMonitor) {
+internal fun Application.fundingWorker(inbox: OperatorInbox, core: SettlementMonitor) {
     val logger = log
     launch(Dispatchers.IO) {
         var cursor: Pair<String, String>? = null
@@ -106,8 +117,8 @@ internal fun Application.fundingWorker(inbox: OperatorInbox, core: RegtestMonito
                 val size = inbox.events.value.size
                 if (size > 0) {
                     val latest = core.fundingCursor()
-                    if (latest != cursor || size != count) {
-                        inbox.refresh(core::receipt)
+                    if (latest != cursor || size != count || core.chain == BitcoinNetwork.TESTNET3) {
+                        inbox.refresh(core)
                         cursor = latest
                         count = size
                     }
@@ -115,9 +126,9 @@ internal fun Application.fundingWorker(inbox: OperatorInbox, core: RegtestMonito
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                logger.warn("Regtest lookup failed; keeping the last observed state")
+                logger.warn("{} lookup failed; keeping the last observed state", core.chain.id)
             }
-            delay(5_000)
+            delay(if (core.chain == BitcoinNetwork.TESTNET3) 60_000 else 5_000)
         }
     }
 }

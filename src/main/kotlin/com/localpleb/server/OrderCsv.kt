@@ -26,7 +26,7 @@ internal data class CsvOrder(
         val encrypted = Base64.getEncoder().encodeToString(Json.encodeToString(wrap).encodeToByteArray())
         // Only validated identifiers, controlled values and encoded data; no free-form listing or chat text.
         return listOf(
-            request.rumor.id, status, request.order.sats, revision, request.rumor.createdAt, "regtest",
+            request.rumor.id, status, request.order.sats, revision, request.rumor.createdAt, request.network.id,
             participants[0], participants[1], participants[2], request.listing?.id.orEmpty(), request.order.exampleAmount,
             contract.address, contract.scriptPubKey, contract.disputeBlocks, contract.buyerKey,
             contract.sellerKey, contract.mediatorKey, outpoint?.substringBefore(':').orEmpty(),
