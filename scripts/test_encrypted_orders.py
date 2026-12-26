@@ -10,7 +10,7 @@ import unittest
 from cryptography.exceptions import InvalidTag
 import psycopg2
 
-from encrypted_orders import Vault, backup, migrate, read, restore, seal, write
+from encrypted_orders import Vault, backup, identity_file, migrate, read, restore, seal, write
 from migrate_postgres import manage_cluster, state_directory
 
 
@@ -18,8 +18,8 @@ def connect(socket, user=None):
     return psycopg2.connect(host=str(socket), port=5432, dbname="postgres", user=user)
 
 
-def initialize(socket, operator):
-    vault = Vault(socket / ".env")
+def initialize(socket, operator, home=None):
+    vault = Vault((home or socket) / ".env")
     vault.initialize()
     manage_cluster("start", socket, True)
     with closing(connect(socket)) as conn, conn, conn.cursor() as cur:
@@ -132,6 +132,10 @@ class EncryptedStorageTest(unittest.TestCase):
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "init":
         initialize(Path(sys.argv[2]), sys.argv[3])
+    elif len(sys.argv) == 5 and sys.argv[1] == "init-catalog":
+        socket = Path(sys.argv[2])
+        vault = initialize(socket, sys.argv[3], home=socket.parent.parent)
+        identity_file(vault, socket / "operator.enc", source=Path(sys.argv[4]))
     elif len(sys.argv) == 3 and sys.argv[1] == "stop":
         manage_cluster("stop", Path(sys.argv[2]), True)
     elif len(sys.argv) == 3 and sys.argv[1] in ("verify", "verify-refund"):

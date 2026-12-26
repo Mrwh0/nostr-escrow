@@ -1,0 +1,218 @@
+package com.localpleb.server
+
+import com.localpleb.shared.bitcoin.BitcoinNetwork
+import com.localpleb.shared.crypto.encodeNostrBech32
+import com.localpleb.shared.crypto.secp.PrivateKey
+import com.localpleb.shared.crypto.signHashSchnorr
+import com.localpleb.shared.data.repository.NostrRelayRepositoryImpl
+import com.localpleb.shared.domain.repository.NostrRelayRepository
+import com.localpleb.shared.escrow.NonceJournal
+import com.localpleb.shared.escrow.OrderRequest
+import com.localpleb.shared.escrow.initiate
+import com.localpleb.shared.nostr.EventFactory
+import com.localpleb.shared.nostr.NostrDataSource
+import com.localpleb.shared.nostr.models.EoseMessage
+import com.localpleb.shared.nostr.models.Filter
+import com.localpleb.shared.nostr.models.NostrEnvelope
+import com.localpleb.shared.nostr.nip17.handleKind1059EventFull
+import com.localpleb.shared.nostr.nip17.wrapMessage
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
+import io.ktor.client.plugins.websocket.WebSockets
+import io.ktor.client.request.get
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.HttpStatusCode
+import io.ktor.server.testing.testApplication
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+internal class CombinedCatalog(
+    private val core: RegtestMonitor, private val operator: PrivateKey,
+    private val buyer: PrivateKey, private val seller: PrivateKey
+) {
+    private fun PrivateKey.pub() = xOnlyPublicKey().value.toHexString()
+    private val listing = EventFactory.createSignedEvent(seller.pub(), 30018,
+        """{"id":"tea","stall_id":"shop","name":"Tea","currency":"SAT","price":100000}"""
+    ) { signHashSchnorr(it, seller) }
+    private val catalog = RehearsalCatalog(buyer.pub(), seller.pub(), operator.pub(), listOf(listing))
+    private val draft = OrderRequest.create(buyer.pub(), operator.pub(), listing, true)
+    private val journal = object : NonceJournal {
+        override suspend fun insert(binding: String, seed: ByteArray) = Unit
+        override suspend fun take(binding: String): ByteArray = error("No trader signing in this fixture")
+    }
+    private val regOrder = runBlocking { journal.initiate(draft, true) }
+    private val testOrder = runBlocking { journal.initiate(draft.draftFor(BitcoinNetwork.TESTNET3), true) }
+    private val explorer = TestnetMonitor { path, body ->
+        check(body == null)
+        when (path) {
+            "/block-height/0" -> BitcoinNetwork.TESTNET3.genesis
+            "/blocks/tip/height" -> "100"
+            "/block-height/100", "/blocks/tip/hash" -> "ab".repeat(32)
+            "/address/${testOrder.contract().address}/utxo" -> "[]"
+            else -> error("Unexpected Testnet3 query: $path")
+        }
+    }
+
+    private fun mailbox(chain: BitcoinNetwork, key: PrivateKey, run: (Path) -> Unit) {
+        val home = Files.createTempDirectory("combined-")
+        val socket = home.resolve("${chain.id}-bot/secure-pg")
+        val identity = Files.createTempFile(home, "fixture-", ".env",
+            PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
+        fun fixture(command: String, vararg args: String) {
+            val pb = ProcessBuilder("python3", "-B", "scripts/test_encrypted_orders.py", command, "$socket", *args)
+            pb.environment()["LOCALPLEB_ESCROW_CHAIN"] = chain.id
+            pb.environment()["LOCALPLEB_OPERATOR_HOME"] = "$home"
+            check(pb.inheritIO().start().waitFor() == 0)
+        }
+        try {
+            val secret = encodeNostrBech32("nsec", key.value)
+            val npub = encodeNostrBech32("npub", key.xOnlyPublicKey().value)
+            Files.writeString(identity, "NOSTR_PARTICIPANT_NSEC=$secret\nNOSTR_PARTICIPANT_NPUB=$npub\n")
+            fixture("init-catalog", key.pub(), "$identity")
+            Files.delete(identity)
+            run(home)
+        } finally {
+            if (Files.exists(socket.resolve("data/postmaster.pid"))) fixture("stop")
+            home.toFile().deleteRecursively()
+        }
+    }
+
+    fun exercise(nak: String) = mailbox(BitcoinNetwork.REGTEST, operator) { reg ->
+        assertFailsWith<IllegalArgumentException> {
+            withCatalogBot(reg, reg, catalog, core, explorer) { _, _ -> error("Shared home accepted") }
+        }
+        mailbox(BitcoinNetwork.TESTNET3, seller) { wrong ->
+            val offline = TestnetMonitor { _, _ -> error("Queried before checking the second identity") }
+            assertFailsWith<IllegalArgumentException> {
+                withCatalogBot(reg, wrong, catalog, core, offline) { _, _ -> error("Wrong operator accepted") }
+            }
+        }
+        mailbox(BitcoinNetwork.TESTNET3, operator) { test ->
+            val wrongChain = TestnetMonitor { _, _ -> BitcoinNetwork.TESTNET4.genesis }
+            assertFailsWith<IllegalStateException> {
+                withCatalogBot(reg, test, catalog, core, wrongChain) { _, _ ->
+                    throw AssertionError("Started on the wrong network")
+                }
+            }
+            withCatalogBot(reg, test, catalog, core, explorer) { local, publicTest ->
+                for (directory in listOf(stateDirectory(reg), test.resolve("testnet3-bot"))) {
+                    val probe = ProcessBuilder("python3", "-B", "-c", """
+                        import fcntl, sys
+                        with open(sys.argv[1], 'r+b') as lock:
+                            try:
+                                fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            except BlockingIOError:
+                                sys.exit(0)
+                            sys.exit(1)
+                    """.trimIndent(), directory.resolve("operator.lock").toString()).start()
+                    assertEquals(0, probe.waitFor(), "Expected exclusive maintenance lock on $directory")
+                }
+                PrivateV6Relay(nak).use { exchange(local, publicTest, it) }
+                checkOrders(local, publicTest)
+                testApplication {
+                    application {
+                        escrowRoutes("local-catalog")
+                        regtestRoutes(local, core)
+                    }
+                    assertEquals("""{"networks":["regtest","testnet3"],"mode":"local-catalog"}""",
+                        client.get("/health").bodyAsText())
+                    fun quote(order: OrderRequest) = "/v1/regtest/${order.rumor.id}/100000/quote"
+                    assertEquals(HttpStatusCode.OK, client.get(quote(regOrder)).status)
+                    assertEquals(HttpStatusCode.NotFound, client.get(quote(testOrder)).status)
+                }
+            }
+            withCatalogBot(reg, test, catalog, core, explorer) { local, publicTest ->
+                checkOrders(local, publicTest)
+                local.refresh(core)
+                val approvals = reg.resolve("regtest-bot/rating-orders.txt")
+                assertEquals(emptyMap(), local.approvedRatings(regOrder.rumor.id, approvals))
+                assertFailsWith<IllegalArgumentException> { local.approvedRatings(testOrder.rumor.id, approvals) }
+                assertTrue(local.canPublishRatings)
+                assertFalse(publicTest.canPublishRatings)
+            }
+        }
+    }
+
+    private fun checkOrders(local: OperatorInbox, test: OperatorInbox) {
+        val desks = listOf(local to core, test to explorer)
+        for ((inbox, order) in listOf(local to regOrder, test to testOrder)) {
+            assertEquals(operator.pub(), inbox.operator)
+            assertEquals(order.rumor.id, inbox.csvOrders().single().request.rumor.id)
+            assertEquals(2, inbox.outbox().size)
+            assertEquals("No verified trader settlement", routeDispute(desks, "settlement ${order.rumor.id}"))
+        }
+        assertNull(local.findOrder(testOrder.rumor.id))
+        assertNull(test.findOrder(regOrder.rumor.id))
+        assertFailsWith<NoSuchElementException> { routeDispute(desks, "settlement unknown") }
+        assertFailsWith<IllegalArgumentException> { routeDispute(desks + desks, "settlement ${testOrder.rumor.id}") }
+    }
+
+    private fun exchange(local: OperatorInbox, test: OperatorInbox, server: PrivateV6Relay) = runBlocking {
+        val saved = wrapMessage(buyer, testOrder.rumor, operator.pub())
+        val live = wrapMessage(buyer, regOrder.rumor, operator.pub())
+        server.seed(listOf(saved))
+        val transport = NostrRelayRepositoryImpl(NostrDataSource(HttpClient(CIO) { install(WebSockets) }))
+        val endpoint = "wss://inbox.example"
+        val ready = CompletableDeferred<Unit>()
+        var subscriptions = 0
+        // Only discovery is synthetic. All history, live messages and replies use the temporary relay.
+        val relay = object : NostrRelayRepository by transport {
+            override suspend fun fetchPage(relay: String, filter: Filter): List<NostrEnvelope> {
+                val key = if (filter.authors == listOf(operator.pub())) operator else buyer
+                return listOf(EventFactory.createSignedEvent(key.pub(), 10050, "", { raw("relay", endpoint) }) {
+                    signHashSchnorr(it, key)
+                })
+            }
+            override suspend fun fetchEventsTillEose(
+                relayUrls: List<String>, filters: List<Filter>, timeoutMs: Long, frameTimeoutMs: Long?
+            ) = transport.fetchEventsTillEose(listOf(server.url), filters, timeoutMs, frameTimeoutMs)
+
+            override suspend fun subscribeToEvents(relayUrls: List<String>, filters: List<Filter>) =
+                transport.subscribeToEvents(listOf(server.url), filters).onEach {
+                    if (it is EoseMessage) {
+                        subscriptions++
+                        ready.complete(Unit)
+                    }
+                }
+
+            override suspend fun publishEventWithStatus(relayUrls: List<String>, event: NostrEnvelope, timeoutMs: Long) =
+                mapOf(endpoint to transport.publishEventWithStatus(listOf(server.url), event, timeoutMs).getValue(server.url))
+        }
+        val bot = NostrOperator(local, relay, listOf(endpoint), test)
+        val listener = launch { bot.listen() }
+        try {
+            withTimeout(20_000) {
+                ready.await()
+                test.events.first { test.contains(saved.id) }
+                server.publish(live)
+                local.events.first { local.contains(live.id) }
+                for ((source, order) in listOf(local to regOrder, test to testOrder)) {
+                    val wrap = source.outbox().single { it.tags.single()[1] == buyer.pub() }
+                    assertTrue(bot.deliver(wrap, source))
+                    val received = server.receive(buyer.pub(), wrap.id)
+                    val reply = order.readReply(checkNotNull(handleKind1059EventFull(received, buyer)))
+                    // LEP omits genesis for Regtest compatibility; Testnet3 must name it explicitly.
+                    assertEquals(if (order === testOrder) BitcoinNetwork.TESTNET3.genesis else null, reply.genesis)
+                    assertEquals(order.contract().address, reply.quote.address)
+                }
+                assertEquals(1, subscriptions)
+            }
+        } finally {
+            listener.cancelAndJoin()
+            transport.close()
+        }
+    }
+}

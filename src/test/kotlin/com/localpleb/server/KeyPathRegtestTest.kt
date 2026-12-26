@@ -418,6 +418,13 @@ class KeyPathRegtestTest {
     fun asyncV6SellerLastAfterPostgresRestart() = encryptedCycle(direct = false, asyncV6 = true)
 
     @Test
+    fun sameMediatorServesBothEncryptedNetworks() {
+        val nak = System.getenv("NAK_BIN")
+        assumeTrue(!nak.isNullOrBlank() && System.getenv("LOCALPLEB_PG_TEST") == "1")
+        withCore { core -> CombinedCatalog(core, operator, buyer, seller).exercise(requireNotNull(nak)) }
+    }
+
+    @Test
     fun concurrentSellerLastSettlements() {
         val nak = System.getenv("NAK_BIN")
         assumeTrue(!nak.isNullOrBlank() && System.getenv("LOCALPLEB_PG_TEST") == "1")
