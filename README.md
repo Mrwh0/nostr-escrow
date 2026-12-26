@@ -210,7 +210,42 @@ the recipient can complete this script path. Retry the exact same decision
 after interrupted delivery. The desk rejects a different outcome or new
 signing round once committed. This cannot revoke a previously signed spend.
 
-### V6 marketplace ratings (opt-in Regtest)
+### Automatic marketplace ratings (opt-in Regtest)
+
+`--regtest-bot --local-relay` can sign kind 30382 aggregates with its
+existing encrypted mediator identity. No second key is needed. Only the
+marketplace at `ws://127.0.0.1:7777` receives these scores, not the private
+relay. Testnet3, public relay mode and unencrypted mailboxes are excluded.
+
+With both traders' consent, place the **complete** set of approved Regtest
+order IDs (not listing or transaction IDs) in `rating-orders.txt` inside
+the active `regtest-bot` directory. Use 1-32 distinct lowercase 64-hex
+IDs, one per line, mode `0600`. Replace the file atomically; for example,
+with `dir` set to that directory and two approved orders:
+
+```sh
+tmp=$(mktemp "${dir:?}/.ratings.XXXXXXXX") &&
+  printf '%s\n' "${order1:?}" "${order2:?}" > "$tmp" &&
+  mv "$tmp" "$dir/rating-orders.txt"
+```
+
+`LOCALPLEB_RATING_ORDERS` overrides this file with a comma-separated list
+for the process lifetime. **Migration:** the old periodic worker required
+`LOCALPLEB_RATING_IDENTITY_FILE`. If it is still set, automatic publication
+is disabled rather than silently changing issuers. Review the approvals
+and unset that variable before starting the bot to publish as the mediator.
+
+The worker checks once per minute. Missing, empty, malformed, duplicate,
+unknown or non-private approvals pause publication without withdrawing
+existing scores. A valid replacement list removes omitted orders from
+the next totals. Chain refresh must complete before publication. A
+confirmed cooperative payout or agreed refund credits both traders; a
+confirmed dispute counts only against the loser. A reorg retracts just
+the affected contributions. Removing a file stops future syncs; it does
+not delete prior assertions from the relay. Never run multiple writers
+for the same issuer and marketplace.
+
+### Standalone v6 marketplace ratings (opt-in Regtest)
 
 Use the same operator identity, home, private relay and disconnected Core as
 dispatch. `pilot.json` is a JSON array of 1–32 local v6 policy objects
@@ -224,8 +259,9 @@ bin/nostr-escrow --ratings-regtest-v6 pilot.json 17879
 
 This previews the aggregate locally. To publish, set `LOCALPLEB_RATING_ORDERS`
 to the exact comma-separated order IDs and `LOCALPLEB_RATING_IDENTITY_FILE`
-to a separate owner-only issuer file. Never reuse an issuer with another
-pilot or the legacy worker: each batch replaces that issuer's entire snapshot.
+to a separate owner-only issuer file. This older one-shot tool does not
+feed clients following the mediator's identity. Never reuse an issuer with
+another pilot: each batch replaces that issuer's entire snapshot.
 
 ```sh
 bin/nostr-escrow --publish-ratings-regtest-v6 pilot.json 17879 7777

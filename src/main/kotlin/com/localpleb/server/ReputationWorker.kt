@@ -1,25 +1,30 @@
 package com.localpleb.server
 
 import com.localpleb.shared.crypto.SecureSigner
-import com.localpleb.shared.crypto.signHashSchnorr
 import com.localpleb.shared.data.repository.NostrRelayRepositoryImpl
 import com.localpleb.shared.domain.repository.NostrRelayRepository
 import com.localpleb.shared.nostr.NostrDataSource
 import com.localpleb.shared.nostr.REPUTATION_KIND
 import com.localpleb.shared.nostr.REPUTATION_LIFETIME
 import com.localpleb.shared.nostr.Reputation
-import com.localpleb.shared.nostr.defaultNostrHttpClient
 import com.localpleb.shared.nostr.latestAssertions
 import com.localpleb.shared.nostr.models.Filter
 import com.localpleb.shared.nostr.models.NostrEnvelope
-import io.ktor.server.application.Application
-import io.ktor.server.application.log
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
+import io.ktor.client.plugins.websocket.WebSockets
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.slf4j.LoggerFactory
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
 import kotlin.time.Clock
 
 internal data class RatedSettlement(
@@ -59,7 +64,7 @@ internal class ReputationPublisher(
     suspend fun sync(orders: Map<String, RatedSettlement>, now: Long): Boolean {
         val totals = aggregate(orders)
         require(orders.values.none { signer.pubKeyHex == it.initiator || signer.pubKeyHex == it.counterparty })
-        // The pilot mailbox is bounded to 32 orders (at most 64 subjects).
+        // Each approved pilot is bounded to 32 orders (at most 64 subjects).
         val filter = Filter(kinds = listOf(REPUTATION_KIND), authors = listOf(signer.pubKeyHex), limit = 100)
         val page = relay.fetchPage(endpoint, filter) ?: return false
         if (page.size >= 100) return false
@@ -88,35 +93,60 @@ internal class ReputationPublisher(
     }
 }
 
-internal fun Application.reputationWorker(inbox: OperatorInbox) {
-    val path = System.getenv("LOCALPLEB_RATING_IDENTITY_FILE") ?: return
-    val logger = log
-    val pilot = System.getenv("LOCALPLEB_RATING_ORDERS").orEmpty().split(',').toSet()
-    val signer = try {
-        require(pilot.all { it.matches(Regex("[0-9a-f]{64}")) })
-        val key = readIdentity(Path.of(path))
-        val issuer = key.xOnlyPublicKey().value.toHexString()
-        require(issuer != inbox.operator)
-        SecureSigner(issuer) { signHashSchnorr(it, key) }
-    } catch (_: Exception) {
-        logger.warn("Reputation disabled: check the dedicated issuer file and pilot order IDs")
-        return
+private val orderId = Regex("[0-9a-f]{64}")
+private const val MAX_APPROVALS = 32
+
+/** Missing approvals or an incomplete chain refresh must not retract the last published scores. */
+internal fun OperatorInbox.approvedRatings(configured: String?, file: Path): Map<String, RatedSettlement>? {
+    val ids = if (configured != null) configured.split(',') else {
+        if (Files.notExists(file, NOFOLLOW_LINKS)) return null
+        require(Files.isRegularFile(file, NOFOLLOW_LINKS))
+        require(Files.getPosixFilePermissions(file, NOFOLLOW_LINKS) == PosixFilePermissions.fromString("rw-------"))
+        val limit = MAX_APPROVALS * 66 // hex ID plus CRLF
+        val bytes = Files.newInputStream(file, NOFOLLOW_LINKS).use { it.readNBytes(limit + 1) }
+        require(bytes.size <= limit)
+        bytes.inputStream().bufferedReader().readLines()
     }
-    launch(Dispatchers.IO) {
-        val relay = NostrRelayRepositoryImpl(NostrDataSource(defaultNostrHttpClient()))
+    val approved = ids.toSet()
+    require(ids.size in 1..MAX_APPROVALS && approved.size == ids.size)
+    require(approved.all { orderId.matches(it) && findOrder(it) != null })
+    return settlements?.filterKeys(approved::contains)
+}
+
+internal fun CoroutineScope.reputationWorker(
+    inbox: OperatorInbox, file: Path, port: Int = 7777,
+    configured: String? = System.getenv("LOCALPLEB_RATING_ORDERS"),
+    separateIssuer: Boolean = System.getenv("LOCALPLEB_RATING_IDENTITY_FILE") != null,
+    waitForNextBatch: suspend () -> Unit = { delay(BATCH_MS) }
+): Job? {
+    if (!inbox.canPublishRatings) return null
+    val logger = LoggerFactory.getLogger(ReputationPublisher::class.java)
+    if (separateIssuer) {
+        logger.warn("Ratings disabled: unset LOCALPLEB_RATING_IDENTITY_FILE to sign as the mediator")
+        return null
+    }
+    return launch(Dispatchers.IO) {
+        val relay = NostrRelayRepositoryImpl(NostrDataSource(HttpClient(CIO) { install(WebSockets) }))
         try {
-            val publisher = ReputationPublisher(signer, relay)
+            val publisher = inbox.ratingPublisher(relay, port)
+            var active: Boolean? = null
             while (isActive) {
-                delay(BATCH_MS)
                 try {
-                    inbox.settlements?.let {
-                        publisher.sync(it.filterKeys(pilot::contains), Clock.System.now().epochSeconds)
+                    val approved = inbox.approvedRatings(configured, file)
+                    if (approved != null) {
+                        check(publisher.sync(approved, Clock.System.now().epochSeconds))
+                        if (active != true) logger.info("Regtest ratings synced")
+                    } else if (active == true) {
+                        logger.info("Regtest ratings paused: waiting for approvals and chain verification")
                     }
+                    active = approved != null
                 } catch (cancel: CancellationException) {
                     throw cancel
                 } catch (_: Exception) {
-                    logger.warn("Local reputation sync unavailable; retrying next batch")
+                    active = false
+                    logger.warn("Regtest ratings paused: check approvals and local relay; retrying next batch")
                 }
+                waitForNextBatch()
             }
         } finally {
             relay.close()

@@ -104,7 +104,7 @@ private fun runBot(directory: Path, network: Boolean, local: Boolean) {
         escrowRoutes("$mode-regtest")
         if (network) nostrWorkers(inbox) else operatorRelay(inbox)
         fundingWorker(inbox, core)
-        if (local) reputationWorker(inbox)
+        if (local) reputationWorker(inbox, directory.resolve("rating-orders.txt"))
         if (local && !inbox.encryptedStorage) orderSnapshotWorker(inbox, directory)
         botRoutes(if (local) inbox else null, core::receipt)
         routing {

@@ -22,6 +22,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 
 class TestnetMonitorTest {
     private val chain = BitcoinNetwork.TESTNET3
@@ -83,6 +84,8 @@ class TestnetMonitorTest {
         fixture("init", socket.toString(), operator.pub())
         try {
             var bot = restart()
+            assertNull(reputationWorker(bot, socket.resolve("rating-orders.txt"),
+                configured = order.rumor.id, separateIssuer = false))
             fun send(key: PrivateKey, message: NostrEnvelope) = bot.accept(wrapMessage(key, message, operator.pub()))
             fun latest(key: PrivateKey) = assertNotNull(handleKind1059EventFull(
                 bot.outbox().last { it.tags.single()[1] == key.pub() }, key))

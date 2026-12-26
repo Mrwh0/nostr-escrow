@@ -1,8 +1,10 @@
 package com.localpleb.server
 
 import com.localpleb.shared.bitcoin.BitcoinNetwork
-
+import com.localpleb.shared.crypto.SecureSigner
 import com.localpleb.shared.crypto.secp.PrivateKey
+import com.localpleb.shared.crypto.signHashSchnorr
+import com.localpleb.shared.domain.repository.NostrRelayRepository
 import com.localpleb.shared.escrow.EscrowAction
 import com.localpleb.shared.escrow.EscrowCommand
 import com.localpleb.shared.escrow.EscrowPhase
@@ -182,6 +184,13 @@ internal class OperatorInbox(
     @Volatile
     var settlements: Map<String, RatedSettlement>? = null
         private set
+
+    val canPublishRatings get() = localAgents && encryptedStorage && chain == BitcoinNetwork.REGTEST
+
+    fun ratingPublisher(relay: NostrRelayRepository, port: Int): ReputationPublisher {
+        require(canPublishRatings)
+        return ReputationPublisher(SecureSigner(operator) { signHashSchnorr(it, key) }, relay, port)
+    }
 
     init {
         if (catalog != null) require(network && localAgents && catalog.operator == operator && !recoveryOnly)
