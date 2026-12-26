@@ -24,7 +24,7 @@ python3 -B scripts/test_encrypted_orders.py
 LocalPleb's `scripts/start_local_escrow.sh` uses `--catalog-bot --local-relay`.
 The operator runs one process with one Nostr identity, one offline catalog,
 one NIP-17 subscription and one paced sender. There is no extra chat for
-disputes. New requests must match the signed network and catalog. Later
+disputes. By default new requests must match the signed network and catalog. Later
 messages refer to orders in that network's encrypted mailbox.
 
 Build `./gradlew installDist`. Use two **different** private operator homes,
@@ -99,6 +99,38 @@ can observe address queries and can misreport inclusion. API errors are
 not confirmations. If broadcasting times out, inspect the original txid;
 do not create a replacement order. Running beside Core with loopback RPC
 is a planned alternative, not part of this mode.
+
+## Generic Regtest admissions (opt-in)
+
+For a local rehearsal, add `genericRegtestSince` to the operator's offline
+catalog JSON as a positive Unix timestamp in **seconds**. Set it once at
+activation (`date +%s`), not on each restart. Use the same `--catalog-bot
+--local-relay` or `--regtest-bot --local-relay` command as before. The
+catalog remains the authority for pinned orders and Testnet3. No live
+marketplace query, seller inventory import or trader registration is needed.
+
+On disconnected Regtest only, additional authenticated seller-last v6
+requests created at or after activation may come from either listing
+direction or be listing-free agreements. The signed listing must be from
+one of the two traders. An author who funds must explicitly sign that
+direction. The existing LEP amount, network, role, time, fee and nonce
+checks still apply. A counterparty needs a reachable NIP-17 inbox and
+their own keys to participate; receiving a contract does not mean they
+accepted or delivered anything. No payment or rating is automatic.
+
+Limit the pilot to 32 unexpired generic requests across the mailbox and
+four per initiator, including completed requests until their original
+deadline. Capacity and ambiguous-direction refusals are non-payable
+private chat messages to the requester only (at most 32 per UTC request
+day). Invalid, stale, pre-activation or wrong-chain requests do not
+trigger these replies. The pilot does not authorize preapprovals, Testnet3
+orders, legacy requests or public ratings.
+
+Remove `genericRegtestSince` and restart with the catalog to close the
+pilot to new requests. Already admitted orders retain their admission
+in encrypted storage for fulfillment and refund under their original
+conditions. Use a build that understands the new `genericRegtest` order
+field for recovery; do not downgrade the mailbox after accepting an order.
 
 ## Regtest
 

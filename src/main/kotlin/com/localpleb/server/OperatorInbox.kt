@@ -21,6 +21,7 @@ import com.localpleb.shared.escrow.SigningPacket
 import com.localpleb.shared.escrow.SigningValidation
 import com.localpleb.shared.escrow.approveRefund
 import com.localpleb.shared.escrow.authorizeFulfillment
+import com.localpleb.shared.escrow.expired
 import com.localpleb.shared.escrow.prepareMediator
 import com.localpleb.shared.escrow.initialOffer
 import com.localpleb.shared.escrow.initialValidation
@@ -49,6 +50,9 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 
 private const val MAX_ORDERS = 32
+private const val MAX_GENERIC_PER_INITIATOR = 4
+private const val SECONDS_PER_DAY = 86_400L
+private fun NostrEnvelope.declinedPrefix() = "declined:${createdAt / SECONDS_PER_DAY}:"
 private const val MAX_EVENTS = 1500
 private val keyPattern = Regex("[0-9a-f]{64}")
 private val helpJson = Json { prettyPrint = true }
@@ -83,7 +87,8 @@ private data class Record(
     val mediatorNonce: String? = null,
     val mediatorPartial: String? = null,
     val consentWrap: String? = null,
-    val consentHeight: Int? = null
+    val consentHeight: Int? = null,
+    val genericRegtest: Boolean = false
 ) {
     val phase get() = action ?: when {
         unconfirmed -> EscrowPhase.UNCONFIRMED
@@ -102,6 +107,7 @@ private data class Record(
         val moved = phase == EscrowPhase.REFUND_REQUESTED && consentWrap != null && receipt?.height != consentHeight
         return if (outpoint == output && pending == unconfirmed && !moved) this
         else Record(request, revision + 1, output, unconfirmed = pending, mediatorNonce = mediatorNonce,
+            genericRegtest = genericRegtest,
             firstConfirmedRevision = firstConfirmedRevision ?: (revision + 1).takeIf { output != null && !pending })
     }
 
@@ -206,6 +212,7 @@ internal class OperatorInbox(
             require(localAgents || !order.usesAgentKeys)
             check(order.rumor.id == id)
             check(order.asyncV6 == (record.mediatorNonce != null))
+            if (record.genericRegtest) check(encryptedStorage && chain == BitcoinNetwork.REGTEST && order.asyncV6)
             orders[id] = order
         }
         encrypted?.verify(csvOrders())
@@ -295,25 +302,70 @@ internal class OperatorInbox(
             else if (localAgents) acceptEvidence(rumor, events)
             return
         }
-        if (rumor.id in state.orders) return
+        if (rumor.id in state.orders || rumor.declinedPrefix() + rumor.id in state.processed) return
         require(!recoveryOnly) { "Recovery mailbox does not accept new orders" }
         require(encryptedStorage || orders.size < MAX_ORDERS)
-        val order = OrderRequest.parse(rumor, operator)
+        val order = try {
+            OrderRequest.parse(rumor, operator)
+        } catch (e: NoSuchElementException) {
+            throw IllegalArgumentException("Unknown network or missing order field", e)
+        } catch (e: IndexOutOfBoundsException) {
+            throw IllegalArgumentException("Incomplete order tags", e)
+        }
         require(order.network == chain)
-        if (catalog != null) require(catalog.accepts(order)) { "Order outside the approved catalog" }
         require(localAgents || !order.usesAgentKeys)
         if (localAgents && order.usesAgentKeys) order.requireCurrentTerms()
         if (order.precommitted) {
             require(orders.values.none { it.keyReference == order.keyReference })
         }
+        val generic = catalog != null && !catalog.accepts(order)
+        if (generic) {
+            val policy = requireNotNull(catalog)
+            require(policy.genericOpen(order)) { "Order outside the approved catalog" }
+            require(encryptedStorage && settlement != null && lookup != null)
+            if (!policy.genericTerms(order)) {
+                return decline(order, events, "A funder-authored listing needs an explicit funding direction.")
+            }
+            if (!hasGenericCapacity(order)) {
+                return decline(order, events, "This mediator is at capacity. Try a new request later.")
+            }
+        }
         val nonce = if (order.asyncV6) {
             require(catalog != null && encryptedStorage && settlement != null && lookup != null)
             runBlocking { journal.prepareMediator(order) }
         } else null
-        val initial = Record(wrap.id, 1, null, mediatorNonce = nonce)
+        val initial = Record(wrap.id, 1, null, mediatorNonce = nonce, genericRegtest = generic)
         val copies = replyCopies(order, initial, null)
         commit(state.copy(events = events, orders = state.orders + (rumor.id to initial)).enqueue(copies), order)
         orders[rumor.id] = order
+    }
+
+    private fun hasGenericCapacity(order: OrderRequest): Boolean {
+        val recent = orders.values.filter {
+            state.orders.getValue(it.rumor.id).genericRegtest && !it.expired()
+        }
+        return recent.size < MAX_ORDERS && recent.count { it.initiator == order.initiator } < MAX_GENERIC_PER_INITIATOR
+    }
+
+    private fun decline(order: OrderRequest, events: List<NostrEnvelope>, reason: String) {
+        // No quote, nonce or order record. Never use a rejection to contact a third party.
+        val prefix = order.rumor.declinedPrefix()
+        if (state.processed.count { it.startsWith(prefix) } >= MAX_ORDERS) return
+        val reply = EventFactory.createUnsignedEvent(operator, order.rumor.kind,
+            "Escrow declined. $reason No contract issued. Do not pay.", {
+                order.members.forEach { p(it) }
+                e(order.rumor.id)
+                raw("localpleb-regtest-chat", "v1")
+                order.listing?.let { subject(it.id) }
+            })
+        val copy = wrapMessage(key, reply, order.initiator)
+        commit(state.copy(events = events, processed = state.processed + (prefix + order.rumor.id))
+            .enqueue(listOf(copy)))
+    }
+
+    private fun authorized(order: OrderRequest, record: Record): Boolean {
+        val policy = catalog ?: return false
+        return if (record.genericRegtest) policy.genericTerms(order) else policy.accepts(order)
     }
 
     private fun Snapshot.enqueue(copies: List<NostrEnvelope>): Snapshot {
@@ -340,7 +392,7 @@ internal class OperatorInbox(
         val order = orders[id] ?: return
         val current = state.orders.getValue(id)
         if (current.phase != EscrowPhase.FUNDED || current.payout != null || current.trader != null) return
-        require(order.supportsAgreedRefund && catalog?.accepts(order) == true)
+        require(order.supportsAgreedRefund && authorized(order, current))
         require(current.firstConfirmedRevision == current.revision && current.mediatorPartial == null)
         val coin = requireNotNull(requireNotNull(lookup)(order.contract(), order.order.sats))
         require(current.observed(coin) == current)
@@ -766,7 +818,7 @@ internal class OperatorInbox(
             val buyer = acceptedOffer(order, stored, proposal)
             packet.verifySeller(order, receipt, buyer)
             val partial = if (order.asyncV6) {
-                require(catalog?.accepts(order) == true && stored.mediatorPartial == null)
+                require(authorized(order, stored) && stored.mediatorPartial == null)
                 runBlocking {
                     journal.authorizeFulfillment(order, receipt, stored.revision, rumor,
                         requireNotNull(stored.mediatorNonce), key)

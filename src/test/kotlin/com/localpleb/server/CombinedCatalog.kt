@@ -2,6 +2,7 @@ package com.localpleb.server
 
 import com.localpleb.shared.bitcoin.BitcoinNetwork
 import com.localpleb.shared.crypto.encodeNostrBech32
+import com.localpleb.shared.crypto.generateRandomKeyPair
 import com.localpleb.shared.crypto.secp.PrivateKey
 import com.localpleb.shared.crypto.signHashSchnorr
 import com.localpleb.shared.data.repository.NostrRelayRepositoryImpl
@@ -47,13 +48,19 @@ internal class CombinedCatalog(
     private val listing = EventFactory.createSignedEvent(seller.pub(), 30018,
         """{"id":"tea","stall_id":"shop","name":"Tea","currency":"SAT","price":100000}"""
     ) { signHashSchnorr(it, seller) }
-    private val catalog = RehearsalCatalog(buyer.pub(), seller.pub(), operator.pub(), listOf(listing))
+    private val pinned = RehearsalCatalog(buyer.pub(), seller.pub(), operator.pub(), listOf(listing))
     private val draft = OrderRequest.create(buyer.pub(), operator.pub(), listing, true)
+    private val otherSeller = generateRandomKeyPair().first
+    private val otherListing = EventFactory.createSignedEvent(otherSeller.pub(), 30018, listing.content) {
+        signHashSchnorr(it, otherSeller)
+    }
+    private val unlisted = OrderRequest.create(buyer.pub(), operator.pub(), otherListing, true)
     private val journal = object : NonceJournal {
         override suspend fun insert(binding: String, seed: ByteArray) = Unit
         override suspend fun take(binding: String): ByteArray = error("No trader signing in this fixture")
     }
-    private val regOrder = runBlocking { journal.initiate(draft, true) }
+    private val regOrder = runBlocking { journal.initiate(unlisted, true) }
+    private val catalog = pinned.copy(genericRegtestSince = regOrder.rumor.createdAt)
     private val testOrder = runBlocking { journal.initiate(draft.draftFor(BitcoinNetwork.TESTNET3), true) }
     private val explorer = TestnetMonitor { path, body ->
         check(body == null)
@@ -108,6 +115,11 @@ internal class CombinedCatalog(
                 }
             }
             withCatalogBot(reg, test, catalog, core, explorer) { local, publicTest ->
+                val wrong = runBlocking { journal.initiate(unlisted.draftFor(BitcoinNetwork.TESTNET3), true) }
+                assertFailsWith<IllegalArgumentException> {
+                    publicTest.accept(wrapMessage(buyer, wrong.rumor, operator.pub()))
+                }
+                assertTrue(publicTest.csvOrders().isEmpty() && publicTest.outbox().isEmpty())
                 for (directory in listOf(stateDirectory(reg), test.resolve("testnet3-bot"))) {
                     val probe = ProcessBuilder("python3", "-B", "-c", """
                         import fcntl, sys
@@ -134,7 +146,7 @@ internal class CombinedCatalog(
                     assertEquals(HttpStatusCode.NotFound, client.get(quote(testOrder)).status)
                 }
             }
-            withCatalogBot(reg, test, catalog, core, explorer) { local, publicTest ->
+            withCatalogBot(reg, test, pinned, core, explorer) { local, publicTest ->
                 checkOrders(local, publicTest)
                 local.refresh(core)
                 val approvals = reg.resolve("regtest-bot/rating-orders.txt")
@@ -143,6 +155,54 @@ internal class CombinedCatalog(
                 assertTrue(local.canPublishRatings)
                 assertFalse(publicTest.canPublishRatings)
             }
+            checkAdmissionLimits(reg, test)
+        }
+    }
+
+    private fun checkAdmissionLimits(reg: Path, test: Path) {
+        val initiator = generateRandomKeyPair().first
+        fun request() = runBlocking {
+            journal.initiate(OrderRequest.direct(initiator.pub(), otherSeller.pub(), operator.pub(),
+                10_000, "Local repair agreement"), true)
+        }
+        val first = request()
+        val wrap = wrapMessage(initiator, first.rumor, operator.pub())
+        withCatalogBot(reg, test, pinned, core, explorer) { local, _ ->
+            assertFailsWith<IllegalArgumentException> { local.accept(wrap) }
+        }
+        val refused = request()
+        withCatalogBot(reg, test, catalog, core, explorer) { local, _ ->
+            val bad = first.rumor
+            val unknownChain = EventFactory.createUnsignedEvent(initiator.pub(), bad.kind,
+                bad.content.replace("regtest", "unknown"), {
+                    bad.tags.forEach { (tag, value) -> raw(tag, value) }
+                }, bad.createdAt)
+            val before = local.outbox()
+            assertFailsWith<IllegalArgumentException> {
+                local.accept(wrapMessage(initiator, unknownChain, operator.pub()))
+            }
+            assertEquals(before, local.outbox())
+            local.accept(wrap)
+            local.accept(wrapMessage(initiator, first.rumor, operator.pub()))
+            repeat(3) { local.accept(wrapMessage(initiator, request().rumor, operator.pub())) }
+            assertEquals(5, local.csvOrders().size)
+        }
+        withCatalogBot(reg, test, catalog, core, explorer) { local, _ ->
+            val previous = local.outbox()
+            local.accept(wrapMessage(initiator, refused.rumor, operator.pub()))
+            val notice = local.outbox().drop(previous.size).single()
+            val text = checkNotNull(handleKind1059EventFull(notice, initiator))
+            assertEquals(operator.pub(), text.pubkey)
+            assertTrue(text.content.contains("Do not pay"))
+            assertTrue(listOf("e", refused.rumor.id) in text.tags)
+            assertFalse(OrderRequest.isUpdate(text))
+            assertNull(local.findOrder(refused.rumor.id))
+        }
+        withCatalogBot(reg, test, catalog, core, explorer) { local, _ ->
+            val previous = local.outbox()
+            local.accept(wrapMessage(initiator, refused.rumor, operator.pub()))
+            assertEquals(previous, local.outbox())
+            assertEquals(5, local.csvOrders().size)
         }
     }
 

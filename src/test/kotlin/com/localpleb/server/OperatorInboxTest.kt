@@ -131,6 +131,19 @@ class OperatorInboxTest {
         assertFails { policy.copy(listings = listOf(wanted("SELL_FOR_BTC"))) }
         assertFails { policy.copy(listings = listOf(wanted("BUY_WITH_BTC", operator))) }
         assertFails { policy.copy(listings = listOf(item.copy(sig = "00".repeat(64)))) }
+        val unlisted = order(wanted("SELL_BTC"), generateRandomKeyPair().first.pub())
+        val created = unlisted.rumor.createdAt
+        val open = policy.copy(genericRegtestSince = created)
+        assertFails { policy.copy(genericRegtestSince = 0) }
+        assertFalse(policy.genericOpen(unlisted))
+        assertFalse(open.copy(genericRegtestSince = created + 1).genericOpen(unlisted, created + 2))
+        assertFalse(open.genericOpen(unlisted, created + 86400))
+        assertTrue(open.genericOpen(unlisted, created) && open.genericTerms(unlisted, created))
+        assertTrue(open.genericTerms(order(item)))
+        assertFalse(open.genericTerms(order(legacy)))
+        assertFalse(open.genericTerms(order(listing, async = false)))
+        assertFalse(open.copy(operator = generateRandomKeyPair().first.pub()).genericTerms(unlisted))
+        assertFails { order(listing.copy(content = listing.content.replace("2400", "2500"))) }
         Unit
     }
 

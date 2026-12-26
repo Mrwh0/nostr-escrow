@@ -1,5 +1,6 @@
 package com.localpleb.server
 
+import com.localpleb.shared.bitcoin.BitcoinNetwork
 import com.localpleb.shared.crypto.util.sha256
 import com.localpleb.shared.escrow.OrderRequest
 import com.localpleb.shared.escrow.PreauthorizedEscrow
@@ -16,12 +17,14 @@ private val productJson = Json { ignoreUnknownKeys = true }
 @Serializable
 internal data class RehearsalCatalog(
     val buyer: String, val seller: String, val operator: String, val listings: List<NostrEnvelope>,
-    val directLimitSat: Long = 0
+    val directLimitSat: Long = 0,
+    val genericRegtestSince: Long? = null
 ) {
     init {
         require(listings.size in 1..10 && listings.distinctBy { it.id }.size == listings.size)
         require(listOf(buyer, seller, operator).distinct().size == 3)
         require(directLimitSat >= 0)
+        require(genericRegtestSince == null || genericRegtestSince > 0)
         listings.forEach {
             // Never infer a buyer's intent from legacy listings with no signed direction.
             if (it.pubkey == buyer) require(productJson.decodeFromString<ProductContent>(it.content).authorFunds == true)
@@ -29,13 +32,31 @@ internal data class RehearsalCatalog(
         }
     }
 
+    private fun current(order: OrderRequest, now: Long) =
+        order.precommitted && order.mediator == operator && order.rumor.createdAt <= now + 60 &&
+            !order.expired(now) && !order.order.exampleAmount
+
     fun accepts(order: OrderRequest, now: Long = Clock.System.now().epochSeconds): Boolean {
-        if (!order.precommitted || order.members != listOf(buyer, seller, operator)) return false
-        if (order.rumor.createdAt > now + 60 || order.expired(now) || order.order.exampleAmount) return false
+        if (!current(order, now) || order.initiator != buyer || order.counterparty != seller) return false
         val listing = order.listing ?: return order.order.sats in 1L..directLimitSat
         if (listing.pubkey == buyer && !order.asyncV6) return false
         // OrderRequest.parse verifies the listing signature and reconstructs the exact terms.
         return listings.any { it.id == listing.id }
+    }
+
+    // Only called on authenticated, parsed requests. A signed direction is mandatory
+    // when the listing author is the funder, just as in the pinned catalog.
+    fun genericTerms(order: OrderRequest, now: Long = Clock.System.now().epochSeconds): Boolean {
+        if (order.network != BitcoinNetwork.REGTEST || !order.asyncV6 || !current(order, now)) return false
+        val listing = order.listing ?: return true
+        return listing.pubkey == order.counterparty || (listing.pubkey == order.initiator &&
+            productJson.decodeFromString<ProductContent>(listing.content).authorFunds == true)
+    }
+
+    fun genericOpen(order: OrderRequest, now: Long = Clock.System.now().epochSeconds): Boolean {
+        val start = genericRegtestSince ?: return false
+        return order.network == BitcoinNetwork.REGTEST && order.asyncV6 && current(order, now) &&
+            now >= start && order.rumor.createdAt >= start
     }
 
     fun approved(message: NostrEnvelope): PreauthorizedEscrow? {

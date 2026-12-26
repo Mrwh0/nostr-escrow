@@ -418,6 +418,23 @@ class KeyPathRegtestTest {
     fun asyncV6SellerLastAfterPostgresRestart() = encryptedCycle(direct = false, asyncV6 = true)
 
     @Test
+    fun genericDirectPayoutAfterClosingAdmissions() = withNode { core, miner ->
+        assumeTrue(System.getenv("LOCALPLEB_PG_TEST") == "1")
+        withMailbox { socket ->
+            cycle(core, miner, dispute = false, direct = true, socket = socket, asyncV6 = true, generic = true)
+        }
+    }
+
+    @Test
+    fun genericListingAgreedRefundAfterClosingAdmissions() = withNode { core, miner ->
+        assumeTrue(System.getenv("LOCALPLEB_PG_TEST") == "1")
+        withMailbox { socket ->
+            cycle(core, miner, dispute = false, agreed = true, award = true, socket = socket,
+                asyncV6 = true, generic = true)
+        }
+    }
+
+    @Test
     fun sameMediatorServesBothEncryptedNetworks() {
         val nak = System.getenv("NAK_BIN")
         assumeTrue(!nak.isNullOrBlank() && System.getenv("LOCALPLEB_PG_TEST") == "1")
@@ -714,7 +731,7 @@ class KeyPathRegtestTest {
         core: RegtestMonitor, miner: String, dispute: Boolean, cooperativeRefund: Boolean = false,
         pending: Boolean = false, award: Boolean? = null, direct: Boolean = false, socket: Path? = null,
         traderRefund: Boolean? = null, competingRefund: Boolean = false, asyncV6: Boolean = false,
-        relay: PrivateV6Relay? = null, agreed: Boolean = false
+        relay: PrivateV6Relay? = null, agreed: Boolean = false, generic: Boolean = false
     ) {
         val catalogOrder = socket != null && !direct
         val amount = if (traderRefund != null || catalogOrder) 100000L else 7500L
@@ -733,7 +750,14 @@ class KeyPathRegtestTest {
             override suspend fun take(binding: String) = checkNotNull(seeds.remove(binding))
         }
         val order = journal.initiate(draft, asyncV6 = asyncV6)
-        val catalog = if (catalogOrder) RehearsalCatalog(buyer.pub(), seller.pub(), operator.pub(),
+        var catalog = if (generic) {
+            val other = generateRandomKeyPair().first
+            val unrelated = EventFactory.createSignedEvent(other.pub(), 30018,
+                """{"id":"other","stall_id":"shop","name":"Other","currency":"SAT","price":12345}"""
+            ) { signHashSchnorr(it, other) }
+            RehearsalCatalog(generateRandomKeyPair().first.pub(), other.pub(), operator.pub(),
+                listOf(unrelated), genericRegtestSince = order.rumor.createdAt)
+        } else if (catalogOrder) RehearsalCatalog(buyer.pub(), seller.pub(), operator.pub(),
             listOf(assertNotNull(order.listing))) else null
         val mailbox = if (traderRefund == null) "mailbox.json" else "trader-$traderRefund.json"
         fun restart() = OperatorInbox(operator, data.resolve(mailbox), network = true,
@@ -770,12 +794,21 @@ class KeyPathRegtestTest {
             assertEquals(expected, order.readReply(latest(buyer)).phase)
         }
         if (catalog != null) {
-            assertFails { send(buyer, draft.rumor) }
+            // A direct draft is just chat until the nonce journal attaches its request tag.
+            if (direct) send(buyer, draft.rumor) else assertFails { send(buyer, draft.rumor) }
+            assertTrue(bot.csvOrders().isEmpty())
             assertTrue(!catalog.accepts(order, order.rumor.createdAt + 86400))
             assertTrue(!catalog.copy(buyer = generateRandomKeyPair().first.pub()).accepts(order))
             assertTrue(bot.outbox().isEmpty())
         }
         send(buyer, order.rumor)
+        if (generic) {
+            assertTrue(!requireNotNull(catalog).accepts(order))
+            catalog = requireNotNull(catalog).copy(genericRegtestSince = null)
+            bot = restart()
+            bot.checkRecovery()
+            assertEquals(3, bot.outbox().size)
+        }
         relay?.publish(wrapMessage(buyer, order.rumor, seller.pub()))
         if (direct) {
             val row = bot.csvOrders().single().row()
