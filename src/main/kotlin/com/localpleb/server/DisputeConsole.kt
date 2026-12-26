@@ -44,6 +44,7 @@ internal class CaseReview(
     val token = sha256((terms.toString() + evidence.joinToString { it.id }).encodeToByteArray()).toHexString()
 
     fun display(): String = buildString {
+        appendLine("Network: ${order.network.id}")
         appendLine(terms)
         appendLine("Funding confirmations: ${coin.confirmations}/${contract.disputeBlocks}")
         order.listing?.let { appendLine("Signed listing: ${Json.encodeToString(it.content)}") }
@@ -58,15 +59,23 @@ internal class CaseReview(
 }
 
 /** Local operator TTY only. Never interpret relay text as an operator decision. */
-internal fun OperatorInbox.disputeConsole(core: SettlementMonitor) {
+internal fun OperatorInbox.disputeConsole(core: SettlementMonitor) = disputeConsole(listOf(this to core))
+
+internal fun disputeConsole(desks: List<Pair<OperatorInbox, SettlementMonitor>>) {
     val tty = System.console() ?: return
-    thread(name = "regtest-disputes", isDaemon = true) {
+    thread(name = "escrow-disputes", isDaemon = true) {
         while (true) {
             val line = tty.readLine() ?: break
-            val result = runCatching { disputeCommand(line, core) }
+            val result = runCatching { routeDispute(desks, line) }
             tty.printf("%s%n", result.getOrDefault("Rejected. Check order, evidence, token, maturity and decision."))
         }
     }
+}
+
+internal fun routeDispute(desks: List<Pair<OperatorInbox, SettlementMonitor>>, line: String): String {
+    val id = requireNotNull(line.trim().split(Regex("\\s+"), limit = 3).getOrNull(1))
+    val (inbox, monitor) = desks.single { (inbox, _) -> inbox.findOrder(id) != null }
+    return inbox.disputeCommand(line, monitor)
 }
 
 internal fun OperatorInbox.disputeCommand(line: String, core: SettlementMonitor? = null): String {

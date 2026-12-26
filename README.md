@@ -19,17 +19,60 @@ Use JDK 21. In the separate `lep-protocol` checkout first run
 python3 -B scripts/test_encrypted_orders.py
 ```
 
-## Testnet3 (experimental)
+## One mediator for Regtest and Testnet3
+
+LocalPleb's `scripts/start_local_escrow.sh` uses `--catalog-bot --local-relay`.
+The operator runs one process with one Nostr identity, one offline catalog,
+one NIP-17 subscription and one paced sender. There is no extra chat for
+disputes. New requests must match the signed network and catalog. Later
+messages refer to orders in that network's encrypted mailbox.
+
+Build `./gradlew installDist`. Use two **different** private operator homes,
+each with its own encryption keys, PostgreSQL cluster and nonce journal.
+For new installations only, initialize each encrypted mailbox with the same
+test Nostr identity file, following the network-specific instructions below.
+Never replace an existing identity or copy one chain's database to the other.
+If existing identities differ, keep operating those mailboxes separately.
+
+Start or resume both encrypted clusters, disconnected Regtest Core and the
+local relay with the signed kind-10050 inbox announcements. Then run:
+
+```sh
+export LOCALPLEB_OPERATOR_HOME=/private/regtest-home
+export LOCALPLEB_TESTNET3_HOME=/private/testnet3-home
+export LOCALPLEB_CATALOG=/private/catalog-policy.json
+export LOCALPLEB_CORE_DATADIR=/private/core-data
+export BITCOIN_BIN=/path/to/core/bin
+build/install/nostr-escrow/bin/nostr-escrow --catalog-bot --local-relay
+```
+
+The shared policy uses the [Regtest catalog format](#regtest). Only include
+listings and direct-order limits approved for **both** test networks. The
+combined command does not merge per-chain catalog files. It acquires both
+maintenance locks, checks the two encrypted identities against the catalog
+and reconciles both chains before serving. Both chains must be available
+at startup. Testnet3 uses Blockstream; see the privacy notes below.
+
+`GET http://127.0.0.1:8788/health` reports `local-catalog` and both network
+names after startup, not live chain freshness. HTTP quotes, previews, status
+and transactions remain Regtest-only. In the local console, use the original
+order ID. Unknown or ambiguous IDs are rejected. Check the network shown
+by `review` before deciding. Do not start another bot or a preauthorization
+desk for this identity. Stop the combined process before maintenance on
+either home. Use that home's network-specific settings for backups.
+
+## Testnet3 only (experimental)
 
 Use `./gradlew installDist` and run `build/install/nostr-escrow/bin/nostr-escrow --check-testnet3`
 for a read-only genesis and tip check. No Bitcoin Core installation, wallet
 RPC, SSH or Blockstream key is needed. This mode uses the existing local
 NIP-17 relay, not public Nostr discovery. It does not start a second relay.
 
-For a new Testnet3 deployment use a distinct operator identity file (mode
-0600, same `NOSTR_PARTICIPANT_NPUB` and `NOSTR_PARTICIPANT_NSEC` format as
-Regtest) and a catalog in the format below, with signed test listings and
-pinning the Testnet3 operator. Do not reuse the Regtest keys, home or catalog.
+For a new Testnet3 deployment use a test identity file (mode 0600,
+`NOSTR_PARTICIPANT_NPUB` and `NOSTR_PARTICIPANT_NSEC`) matching the approved
+operator and signed test listings. Use a dedicated Testnet3 home. For combined
+mode, stop after `--verify` and use the combined command above instead of
+starting this separate bot.
 In a dedicated shell, with `IDENTITY_FILE` and `CATALOG_FILE` set to absolute
 paths, run from this repository:
 
@@ -212,8 +255,10 @@ signing round once committed. This cannot revoke a previously signed spend.
 
 ### Automatic marketplace ratings (opt-in Regtest)
 
-`--regtest-bot --local-relay` can sign kind 30382 aggregates with its
-existing encrypted mediator identity. No second key is needed. Only the
+`--regtest-bot --local-relay` and `--catalog-bot --local-relay` can sign
+kind 30382 aggregates with the existing encrypted Regtest mediator identity.
+The combined worker reads only the Regtest approval list and verified
+Regtest settlements. No second signing key is needed. Only the
 marketplace at `ws://127.0.0.1:7777` receives these scores, not the private
 relay. Testnet3, public relay mode and unencrypted mailboxes are excluded.
 
@@ -421,6 +466,8 @@ distribution ZIP and checksum are uploaded; CI does not deploy the service.
 
 ## Storage by command
 
+- `--catalog-bot --local-relay` requires both encrypted homes. It does not
+  initialize either mailbox or use plaintext files as a fallback.
 - `--regtest-bot --local-relay` opens the encrypted PostgreSQL mailbox for
   existing orders and approved catalog requests. It does not fall back to CSV or create a blank mailbox.
 - `--rehearse-catalog-v6` and the v6 dispatch commands still use separate

@@ -15,6 +15,7 @@ import io.ktor.server.application.Application
 import io.ktor.server.application.log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filterIsInstance
@@ -62,9 +63,15 @@ internal suspend fun recoverPages(
 internal class NostrOperator(
     private val inbox: OperatorInbox,
     private val relay: NostrRelayRepository,
-    private val discovery: List<String>? = null
+    private val discovery: List<String>? = null,
+    secondary: OperatorInbox? = null
 ) {
+    private val mailboxes = listOfNotNull(inbox, secondary)
     private val publisher = PacedInboxPublisher()
+
+    init {
+        require(secondary !== inbox && (secondary == null || secondary.operator == inbox.operator))
+    }
 
     suspend fun listen(): Boolean {
         val urls = relay.discoverInbox(inbox.operator, discovery)
@@ -75,7 +82,7 @@ internal class NostrOperator(
             try {
                 recoverPages(inbox.operator, { page ->
                     for (event in page) {
-                        if (event.id in history || inbox.contains(event.id)) continue
+                        if (event.id in history || mailboxes.any { it.contains(event.id) }) continue
                         if (bytes + event.content.length > HISTORY_BYTES) break
                         if (!event.verify()) continue
                         bytes += event.content.length
@@ -91,32 +98,49 @@ internal class NostrOperator(
                 // A missing history relay must not prevent the remaining inboxes going live.
             }
         }
-        inbox.replayHistory(history.values)
         val filter = Filter(kinds = listOf(1059), p = listOf(inbox.operator), limit = 200)
-        relay.subscribeToEvents(urls, listOf(filter)).filterIsInstance<EventMessage>().collect { delivery ->
+        coroutineScope {
+            // Preserve replay-before-live order per chain without blocking Core on explorer lookups.
+            val queues = mailboxes.map { mailbox ->
+                val queue = Channel<NostrEnvelope>(HISTORY_SIZE)
+                launch(Dispatchers.IO) {
+                    mailbox.replayHistory(history.values)
+                    for (wrap in queue) {
+                        try {
+                            mailbox.accept(wrap)
+                        } catch (_: IllegalArgumentException) {
+                            // Each mailbox checks the signed network and its own order IDs.
+                        }
+                    }
+                }
+                queue
+            }
             try {
-                inbox.accept(delivery.event)
-            } catch (_: IllegalArgumentException) {
-                // Unauthenticated wraps and malformed requests must not terminate the subscription.
+                relay.subscribeToEvents(urls, listOf(filter)).filterIsInstance<EventMessage>().collect { delivery ->
+                    for (queue in queues) queue.send(delivery.event)
+                }
+            } finally {
+                queues.forEach { it.close() }
             }
         }
         return true
     }
 
-    suspend fun deliver(wrap: NostrEnvelope): Boolean {
+    suspend fun deliver(wrap: NostrEnvelope, source: OperatorInbox = inbox): Boolean {
+        require(source in mailboxes)
         val recipient = wrap.tags.single { it.firstOrNull() == "p" }[1]
         val urls = relay.discoverInbox(recipient, discovery)
         val delivered = publisher.send(relay, urls, wrap)
-        if (delivered) inbox.acknowledge(wrap.id)
+        if (delivered) source.acknowledge(wrap.id)
         return delivered
     }
 }
 
-internal fun Application.nostrWorkers(inbox: OperatorInbox) {
+internal fun Application.nostrWorkers(inbox: OperatorInbox, secondary: OperatorInbox? = null) {
     val logger = log
     launch(Dispatchers.IO) {
         val relay = NostrRelayRepositoryImpl(NostrDataSource(defaultNostrHttpClient()))
-        val bot = NostrOperator(inbox, relay)
+        val bot = NostrOperator(inbox, relay, secondary = secondary)
         try {
             coroutineScope {
                 launch {
@@ -133,27 +157,31 @@ internal fun Application.nostrWorkers(inbox: OperatorInbox) {
                         delay(LOOKUP_INTERVAL)
                     }
                 }
-                val retryAt = mutableMapOf<String, Long>()
-                while (isActive) {
-                    val wrap = inbox.outbox().firstOrNull { (retryAt[it.id] ?: 0L) <= System.currentTimeMillis() }
-                    if (wrap != null) {
-                        val sent = try {
-                            bot.deliver(wrap)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            false
+                suspend fun drain(source: OperatorInbox) {
+                    val retryAt = mutableMapOf<String, Long>()
+                    while (isActive) {
+                        val wrap = source.outbox().firstOrNull { (retryAt[it.id] ?: 0L) <= System.currentTimeMillis() }
+                        if (wrap != null) {
+                            val sent = try {
+                                bot.deliver(wrap, source)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                false
+                            }
+                            if (sent) {
+                                retryAt.remove(wrap.id)
+                                logger.info("NIP-17 recipient copy accepted")
+                            } else {
+                                retryAt[wrap.id] = System.currentTimeMillis() + REFRESH_INTERVAL
+                                logger.warn("NIP-17 recipient copy pending; retry in 15 minutes")
+                            }
                         }
-                        if (sent) {
-                            retryAt.remove(wrap.id)
-                            logger.info("NIP-17 recipient copy accepted")
-                        } else {
-                            retryAt[wrap.id] = System.currentTimeMillis() + REFRESH_INTERVAL
-                            logger.warn("NIP-17 recipient copy pending; retry in 15 minutes")
-                        }
+                        delay(escrowWriteIntervalMs)
                     }
-                    delay(escrowWriteIntervalMs)
                 }
+                if (secondary != null) launch { drain(secondary) }
+                drain(inbox)
             }
         } finally {
             relay.close()
