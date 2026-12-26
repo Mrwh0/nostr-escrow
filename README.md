@@ -28,7 +28,7 @@ NIP-17 relay, not public Nostr discovery. It does not start a second relay.
 
 For a new Testnet3 deployment use a distinct operator identity file (mode
 0600, same `NOSTR_PARTICIPANT_NPUB` and `NOSTR_PARTICIPANT_NSEC` format as
-Regtest) and a catalog in the format below, signed by the test seller and
+Regtest) and a catalog in the format below, with signed test listings and
 pinning the Testnet3 operator. Do not reuse the Regtest keys, home or catalog.
 In a dedicated shell, with `IDENTITY_FILE` and `CATALOG_FILE` set to absolute
 paths, run from this repository:
@@ -62,7 +62,13 @@ is a planned alternative, not part of this mode.
 `--regtest-bot --local-relay` opens the PostgreSQL mailbox in recovery mode
 unless `LOCALPLEB_REGTEST_CATALOG` points to an operator-approved JSON file
 with `buyer`, `seller`, `operator` (hex public keys) and `listings` (signed
-kind-30018 events). Optional `directLimitSat` allows direct orders between
+kind-30018 events). `buyer` is the BTC funder and `seller` the payout
+recipient, regardless of who published the listing. A buyer-authored
+listing requires signed `localpleb_direction` of `BUY_WITH_BTC` or `SELL_BTC`
+and a seller-last v6 order with the exact approved responder. A response
+in chat does not authorize funding. Legacy listings without a direction
+and the separate preauthorization desk remain seller-authored only.
+Optional `directLimitSat` allows direct orders between
 the pinned parties up to that amount; omitted or zero disables them.
 Use a separate disposable operator home and disconnected Regtest node.
 Only fresh precommitted LEP orders are admitted. The bot issues the contract,

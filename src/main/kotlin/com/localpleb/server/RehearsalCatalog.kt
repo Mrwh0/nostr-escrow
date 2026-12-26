@@ -5,8 +5,12 @@ import com.localpleb.shared.escrow.OrderRequest
 import com.localpleb.shared.escrow.PreauthorizedEscrow
 import com.localpleb.shared.escrow.expired
 import com.localpleb.shared.nostr.models.NostrEnvelope
+import com.localpleb.shared.nostr.models.ProductContent
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import kotlin.time.Clock
+
+private val productJson = Json { ignoreUnknownKeys = true }
 
 /** Offline operator allowlist, never fetched from the marketplace relay. */
 @Serializable
@@ -19,24 +23,27 @@ internal data class RehearsalCatalog(
         require(listOf(buyer, seller, operator).distinct().size == 3)
         require(directLimitSat >= 0)
         listings.forEach {
-            require(it.pubkey == seller)
-            OrderRequest.create(buyer, operator, it, agent = true)
+            // Never infer a buyer's intent from legacy listings with no signed direction.
+            if (it.pubkey == buyer) require(productJson.decodeFromString<ProductContent>(it.content).authorFunds == true)
+            OrderRequest.create(buyer, operator, it, agent = true, counterparty = seller)
         }
     }
 
     fun accepts(order: OrderRequest, now: Long = Clock.System.now().epochSeconds): Boolean {
         if (!order.precommitted || order.members != listOf(buyer, seller, operator)) return false
         if (order.rumor.createdAt > now + 60 || order.expired(now) || order.order.exampleAmount) return false
-        if (order.listing == null) return order.order.sats in 1L..directLimitSat
+        val listing = order.listing ?: return order.order.sats in 1L..directLimitSat
+        if (listing.pubkey == buyer && !order.asyncV6) return false
         // OrderRequest.parse verifies the listing signature and reconstructs the exact terms.
-        return listings.any { it.id == order.listing?.id }
+        return listings.any { it.id == listing.id }
     }
 
     fun approved(message: NostrEnvelope): PreauthorizedEscrow? {
         if (message.pubkey != buyer || message.tags.lastOrNull()?.firstOrNull() != "localpleb-v6-terms") return null
         val fields = message.tags.last().getOrNull(1)?.split(':', limit = 4) ?: return null
         if (fields.size != 4 || !fields.first().matches(Regex("[0-9a-f]{64}"))) return null
-        val listing = listings.singleOrNull { it.id == fields[2] } ?: return null
+        // The separate preauthorization desk only supports seller-authored offers.
+        val listing = listings.singleOrNull { it.pubkey == seller && it.id == fields[2] } ?: return null
         val order = OrderRequest.create(buyer, operator, listing, agent = true)
         val reference = "LocalPleb/v6/${fields.first()}/${listing.id}/${order.title}"
         val terms = PreauthorizedEscrow(sha256(reference.encodeToByteArray()).toHexString(),
