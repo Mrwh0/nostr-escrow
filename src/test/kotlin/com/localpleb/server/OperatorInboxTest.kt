@@ -109,6 +109,32 @@ class OperatorInboxTest {
     }
 
     @Test
+    fun authorFundedCatalogPinsTheRespondentAndRequiresExplicitDirection() = runBlocking {
+        fun wanted(direction: String, author: PrivateKey = buyer) = EventFactory.createSignedEvent(
+            author.pub(), 30018, listing.content.dropLast(1) + ""","localpleb_direction":"$direction"}"""
+        ) { signHashSchnorr(it, author) }
+        val item = wanted("BUY_WITH_BTC")
+        val policy = RehearsalCatalog(buyer.pub(), seller.pub(), operator.pub(), listOf(item, listing))
+        val journal = object : NonceJournal {
+            override suspend fun insert(binding: String, seed: ByteArray) = Unit
+            override suspend fun take(binding: String): ByteArray = error("Admission never signs")
+        }
+        suspend fun order(product: NostrEnvelope, peer: String = seller.pub(), async: Boolean = true) =
+            journal.initiate(OrderRequest.create(buyer.pub(), operator.pub(), product, true, peer), async)
+        assertTrue(policy.accepts(order(item)))
+        assertTrue(policy.accepts(order(listing)))
+        assertFalse(policy.accepts(order(item, generateRandomKeyPair().first.pub())))
+        assertFalse(policy.accepts(order(item, async = false)))
+        assertFalse(policy.accepts(order(wanted("SELL_BTC"))))
+        val legacy = EventFactory.createSignedEvent(buyer.pub(), 30018, listing.content) { signHashSchnorr(it, buyer) }
+        assertFails { policy.copy(listings = listOf(legacy)) }
+        assertFails { policy.copy(listings = listOf(wanted("SELL_FOR_BTC"))) }
+        assertFails { policy.copy(listings = listOf(wanted("BUY_WITH_BTC", operator))) }
+        assertFails { policy.copy(listings = listOf(item.copy(sig = "00".repeat(64)))) }
+        Unit
+    }
+
+    @Test
     fun recoveryMailboxDoesNotAdmitNewInvitations() {
         val inbox = OperatorInbox(operator, path, network = true, localAgents = true, recoveryOnly = true)
         val invitation = wrapMessage(buyer, request.rumor, operator.pub())
