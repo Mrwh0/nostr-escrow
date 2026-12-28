@@ -71,7 +71,7 @@ internal fun loadOperator(
     sharedCatalog: RehearsalCatalog? = null
 ): OperatorInbox {
     val secure = directory.resolve("secure-pg")
-    val encrypted = if (mode == "local-relay") {
+    val encrypted = if (mode == "local-relay" || mode == "remote-inboxes") {
         EncryptedOrders(secure.toAbsolutePath(), home.resolve(".env"), core.chain)
     } else null
     val key = if (encrypted != null) parseIdentity(encrypted.identity())
@@ -80,9 +80,12 @@ internal fun loadOperator(
     val catalog = if (encrypted != null) sharedCatalog ?: System.getenv("LOCALPLEB_${core.chain.id.uppercase()}_CATALOG")?.let {
         Json.decodeFromString<RehearsalCatalog>(Files.readString(Path.of(it)))
     } else null
+    if (mode == "remote-inboxes") {
+        require(core.chain == BitcoinNetwork.REGTEST && catalog != null) { "Set LOCALPLEB_REGTEST_CATALOG" }
+    }
     return OperatorInbox(key, directory.resolve(mailbox), mode != "isolated",
-        localAgents = mode == "local-relay", settlement = core::settle, lookup = core::receipt, encrypted = encrypted,
-        recoveryOnly = mode == "local-relay" && catalog == null, catalog = catalog, chain = core.chain)
+        localAgents = encrypted != null, settlement = core::settle, lookup = core::receipt, encrypted = encrypted,
+        recoveryOnly = encrypted != null && catalog == null, catalog = catalog, chain = core.chain)
 }
 
 internal fun Application.orderSnapshotWorker(inbox: OperatorInbox, directory: Path) {

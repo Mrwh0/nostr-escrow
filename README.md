@@ -12,12 +12,66 @@ a Compose client or marketplace.
 Use JDK 21. In the separate `lep-protocol` checkout first run
 `./gradlew localRelease`, `sha256sum --check --strict release.sha256` and
 `./gradlew publishToMavenLocal`. This installs
-`org.localpleb:lep-protocol-jvm:0.1.0-regtest.24` locally. Then in this repo:
+`org.localpleb:lep-protocol-jvm:0.1.0-regtest.29` locally. Then in this repo:
 
 ```sh
 ./gradlew verifyLep test distZip
 python3 -B scripts/test_encrypted_orders.py
 ```
+
+## Remote inboxes with disconnected Regtest
+
+Gobot welcomes both traders on the first live message in a new mediated
+listing chat. Its two encrypted copies and the incoming wrap are saved
+together. No greetings for private DMs, old history or active contracts.
+The operator review binds up to 32 authenticated messages per trader to
+the exact listing, invitation, network and ordered roles. Discussion is
+context, not authorization or a substitute for formal dispute evidence.
+
+For an existing encrypted Regtest operator, start its PostgreSQL cluster
+and disconnected Core first. Check recovery and pending deliveries before
+switching transport: the same mailbox and nonce journal are reused.
+Do not run another worker against this directory. Use an approved inbox
+set shared with the clients, for example:
+
+```sh
+export LOCALPLEB_OPERATOR_HOME=/private/regtest-home
+export LOCALPLEB_REGTEST_CATALOG=/private/regtest-policy.json
+export LOCALPLEB_CORE_DATADIR=/private/regtest-core
+export BITCOIN_BIN=/path/to/bitcoin/bin
+build/install/nostr-escrow/bin/nostr-escrow --check-localpleb-inbox --auth-reads
+```
+
+This one-shot check validates the disconnected chain, catalog identity,
+encrypted mailbox and empty outbox, then authenticates a recipient read.
+It verifies the operator's current signed list or signs a preview in memory.
+It does not publish, process orders or start the settlement worker.
+
+Only if the operator chooses to publicly advertise the hosted inbox, run
+`--publish-localpleb-inbox <operator-hex-pubkey> --auth-reads` on the same
+binary. This signs a public kind 10050 with a single `relay` tag. It verifies
+the stored event, skips an identical list and refuses a different one.
+It does not update other providers. Before starting the worker, the optional
+`--check-localpleb-delivery <wrap-id> --auth-reads` verifies a prearranged
+`LocalPleb delivery check` message in the newest 200 wraps from the
+configured buyer, with exactly the three catalog participants as `p` tags.
+It prints only the verified rumor ID, not message contents, and never
+processes orders. After registration, start the worker:
+
+```sh
+build/install/nostr-escrow/bin/nostr-escrow --regtest-bot --localpleb-inbox --auth-reads
+```
+
+This requires a signed kind 10050 list for each participant, including
+the operator. Only configured, advertised destinations are eligible.
+Startup does not publish an inbox list. `--auth-reads` explicitly authorizes
+the encrypted operator to answer NIP-42 on its own recipient subscriptions
+at `wss://nostr.read-books.org/inbox` only, including history pages and
+reconnects. It never authenticates anonymous writes. The alternative
+`--regtest-bot --remote-inboxes` accepts a comma-separated list in
+`LOCALPLEB_REMOTE_INBOXES` for other providers without authenticated reads.
+The HTTP monitor is not a Nostr relay. This
+mode does not start Testnet3, a reputation publisher or a local relay.
 
 ## One mediator for Regtest and Testnet3
 
@@ -119,10 +173,12 @@ their own keys to participate; receiving a contract does not mean they
 accepted or delivered anything. No payment or rating is automatic.
 
 Limit the pilot to 32 unexpired generic requests across the mailbox and
-four per initiator, including completed requests until their original
+30 per initiator, including completed requests until their original
 deadline. Capacity and ambiguous-direction refusals are non-payable
-private chat messages to the requester only (at most 32 per UTC request
-day). Invalid, stale, pre-activation or wrong-chain requests do not
+`escrow.update` / `declined` replies to the requester only (at most 32 per UTC request
+day). They reference the exact initiation and carry `capacity_reached` or
+`funding_direction_required`. Replays do not create a contract. A new
+purchase needs a fresh invitation. Invalid, stale, pre-activation or wrong-chain requests do not
 trigger these replies. The pilot does not authorize preapprovals, Testnet3
 orders, legacy requests or public ratings.
 

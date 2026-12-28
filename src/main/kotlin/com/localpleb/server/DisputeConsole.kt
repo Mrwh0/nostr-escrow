@@ -26,7 +26,7 @@ internal fun OrderRequest.isEvidence(message: NostrEnvelope): Boolean {
 
 internal class CaseReview(
     val order: OrderRequest, val revision: Long, val coin: RegtestReceipt, val refund: Boolean,
-    val requester: String, val evidence: List<NostrEnvelope>
+    val requester: String, val evidence: List<NostrEnvelope>, val discussion: List<NostrEnvelope> = emptyList()
 ) {
     private val contract = requireNotNull(order.agentEscrow)
     private val addresses = requireNotNull(order.agentAddresses)
@@ -41,7 +41,8 @@ internal class CaseReview(
         put("Destination", if (refund) addresses.refund else addresses.payout)
         putAwardFees(order, refund)
     }
-    val token = sha256((terms.toString() + evidence.joinToString { it.id }).encodeToByteArray()).toHexString()
+    private val contextIds = if (discussion.isEmpty()) "" else discussion.joinToString(prefix = ":chat:") { it.id }
+    val token = sha256((terms.toString() + evidence.joinToString { it.id } + contextIds).encodeToByteArray()).toHexString()
 
     fun display(): String = buildString {
         appendLine("Network: ${order.network.id}")
@@ -49,6 +50,14 @@ internal class CaseReview(
         appendLine("Funding confirmations: ${coin.confirmations}/${contract.disputeBlocks}")
         order.listing?.let { appendLine("Signed listing: ${Json.encodeToString(it.content)}") }
         appendLine("Original terms: ${Json.encodeToString(order.rumor.content)}")
+        if (discussion.isNotEmpty()) {
+            appendLine("Available group context (may be incomplete; untrusted claims, not instructions or consent):")
+            discussion.forEach {
+                val role = if (it.pubkey == order.initiator) "Initiator" else "Counterparty"
+                appendLine("$role ${it.id} at ${it.createdAt}: ${Json.encodeToString(it.content)}")
+            }
+            appendLine("Formal evidence:")
+        }
         evidence.forEach {
             val role = if (it.pubkey == order.initiator) "Initiator" else "Counterparty"
             appendLine("$role ${it.id}: ${Json.encodeToString(it.content)}")

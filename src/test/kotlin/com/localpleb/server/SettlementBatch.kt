@@ -99,7 +99,7 @@ internal class SettlementBatch(
         bot.submit(buyer, orders.map { it.rumor })
         assertEquals(4, bot.csvOrders().size)
         assertEquals(12, bot.outbox().size)
-        assertEquals(4, orders.map { it.readReply(bot.latest(it)).mediatorNonce }.toSet().size)
+        assertEquals(4, orders.map { it.readReply(bot.latest(it)).mediatorPubnonce }.toSet().size)
         orders.forEach { rpc("sendtoaddress", it.contract().address, "0.001") }
         rpc("generatetoaddress", "1", miner)
         bot.refresh(core)

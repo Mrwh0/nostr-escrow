@@ -40,6 +40,12 @@ fun main(args: Array<String>) {
         }
     } else if (args.size == 2 && args[0] == "--check-regtest-backup") {
         checkRecoveredOperator(Path.of(args[1]))
+    } else if (args.contentEquals(arrayOf("--check-localpleb-inbox", "--auth-reads"))) {
+        hostedRegistration(publishFor = null)
+    } else if (args.size == 3 && args[0] == "--check-localpleb-delivery" && args[2] == "--auth-reads") {
+        hostedRegistration(publishFor = null, checkWrap = args[1])
+    } else if (args.size == 3 && args[0] == "--publish-localpleb-inbox" && args[2] == "--auth-reads") {
+        hostedRegistration(publishFor = args[1])
     } else if (args.size == 3 && args[0] == "--ratings-regtest-v6") {
         v6Ratings(Path.of(args[1]), args[2].toInt(), publish = false)
     } else if (args.size in 3..4 && args[0] == "--publish-ratings-regtest-v6") {
@@ -64,6 +70,10 @@ fun main(args: Array<String>) {
     } else if (args.contentEquals(arrayOf("--testnet3-bot", "--local-relay"))) {
         useLocalTestRelay()
         startTestnet3Bot()
+    } else if (args.contentEquals(arrayOf("--regtest-bot", "--localpleb-inbox", "--auth-reads"))) {
+        startRemoteRegtest(RemoteInboxes.hosted())
+    } else if (args.contentEquals(arrayOf("--regtest-bot", "--remote-inboxes"))) {
+        startRemoteRegtest(RemoteInboxes.parse(requireNotNull(System.getenv("LOCALPLEB_REMOTE_INBOXES"))))
     } else if (args.contentEquals(arrayOf("--regtest-bot", "--local-relay"))) {
         useLocalTestRelay()
         startRegtestBot(network = true, local = true)

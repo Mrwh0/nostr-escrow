@@ -7,9 +7,11 @@ import com.localpleb.shared.crypto.secp.PrivateKey
 import com.localpleb.shared.crypto.signHashSchnorr
 import com.localpleb.shared.data.repository.NostrRelayRepositoryImpl
 import com.localpleb.shared.domain.repository.NostrRelayRepository
+import com.localpleb.shared.escrow.DeclineReason
 import com.localpleb.shared.escrow.NonceJournal
 import com.localpleb.shared.escrow.OrderRequest
 import com.localpleb.shared.escrow.initiate
+import com.localpleb.shared.escrow.readDecline
 import com.localpleb.shared.nostr.EventFactory
 import com.localpleb.shared.nostr.NostrDataSource
 import com.localpleb.shared.nostr.models.EoseMessage
@@ -161,8 +163,8 @@ internal class CombinedCatalog(
 
     private fun checkAdmissionLimits(reg: Path, test: Path) {
         val initiator = generateRandomKeyPair().first
-        fun request() = runBlocking {
-            journal.initiate(OrderRequest.direct(initiator.pub(), otherSeller.pub(), operator.pub(),
+        fun request(sender: PrivateKey = initiator) = runBlocking {
+            journal.initiate(OrderRequest.direct(sender.pub(), otherSeller.pub(), operator.pub(),
                 10_000, "Local repair agreement"), true)
         }
         val first = request()
@@ -170,7 +172,9 @@ internal class CombinedCatalog(
         withCatalogBot(reg, test, pinned, core, explorer) { local, _ ->
             assertFailsWith<IllegalArgumentException> { local.accept(wrap) }
         }
-        val refused = request()
+        val refused = runBlocking {
+            journal.initiate(OrderRequest.create(initiator.pub(), operator.pub(), otherListing, true), true)
+        }
         withCatalogBot(reg, test, catalog, core, explorer) { local, _ ->
             val bad = first.rumor
             val unknownChain = EventFactory.createUnsignedEvent(initiator.pub(), bad.kind,
@@ -184,8 +188,8 @@ internal class CombinedCatalog(
             assertEquals(before, local.outbox())
             local.accept(wrap)
             local.accept(wrapMessage(initiator, first.rumor, operator.pub()))
-            repeat(3) { local.accept(wrapMessage(initiator, request().rumor, operator.pub())) }
-            assertEquals(5, local.csvOrders().size)
+            repeat(29) { local.accept(wrapMessage(initiator, request().rumor, operator.pub())) }
+            assertEquals(30, local.csvOrders().count { it.request.initiator == initiator.pub() })
         }
         withCatalogBot(reg, test, catalog, core, explorer) { local, _ ->
             val previous = local.outbox()
@@ -193,7 +197,8 @@ internal class CombinedCatalog(
             val notice = local.outbox().drop(previous.size).single()
             val text = checkNotNull(handleKind1059EventFull(notice, initiator))
             assertEquals(operator.pub(), text.pubkey)
-            assertTrue(text.content.contains("Do not pay"))
+            assertEquals(DeclineReason.CAPACITY_REACHED, refused.readDecline(text))
+            assertNull(first.readDecline(text))
             assertTrue(listOf("e", refused.rumor.id) in text.tags)
             assertFalse(OrderRequest.isUpdate(text))
             assertNull(local.findOrder(refused.rumor.id))
@@ -202,7 +207,15 @@ internal class CombinedCatalog(
             val previous = local.outbox()
             local.accept(wrapMessage(initiator, refused.rumor, operator.pub()))
             assertEquals(previous, local.outbox())
-            assertEquals(5, local.csvOrders().size)
+            // The earlier listing and 30 direct requests leave one shared slot.
+            assertEquals(31, local.csvOrders().size)
+            val last = request(buyer)
+            local.accept(wrapMessage(buyer, last.rumor, operator.pub()))
+            assertEquals(32, local.csvOrders().size)
+            val overflow = request(buyer)
+            local.accept(wrapMessage(buyer, overflow.rumor, operator.pub()))
+            assertNull(local.findOrder(overflow.rumor.id))
+            assertEquals(32, local.csvOrders().size)
         }
     }
 

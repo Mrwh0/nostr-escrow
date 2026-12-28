@@ -99,7 +99,7 @@ class TestnetMonitorTest {
             bot.refresh(monitor)
             val ready = latest(seller)
             val update = order.readReply(ready)
-            assertEquals(contract.mediatorNonce, update.mediatorNonce)
+            assertEquals(contract.mediatorPubnonce, update.mediatorPubnonce)
             val contribution = order.signFulfillment(update, ready, order.rumor, seller).message(order)
             send(seller, contribution)
             bot = restart()

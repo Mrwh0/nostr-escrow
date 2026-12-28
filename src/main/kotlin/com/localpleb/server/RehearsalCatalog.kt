@@ -59,6 +59,14 @@ internal data class RehearsalCatalog(
             now >= start && order.rumor.createdAt >= start
     }
 
+    fun acceptsChat(thread: TradeContext, createdAt: Long): Boolean {
+        val now = Clock.System.now().epochSeconds
+        if (createdAt > now + 60) return false
+        if (thread.members == listOf(buyer, seller, operator) && listings.any { it.id == thread.listing }) return true
+        val start = genericRegtestSince ?: return false
+        return thread.network == BitcoinNetwork.REGTEST && now >= start && createdAt >= start
+    }
+
     fun approved(message: NostrEnvelope): PreauthorizedEscrow? {
         if (message.pubkey != buyer || message.tags.lastOrNull()?.firstOrNull() != "localpleb-v6-terms") return null
         val fields = message.tags.last().getOrNull(1)?.split(':', limit = 4) ?: return null

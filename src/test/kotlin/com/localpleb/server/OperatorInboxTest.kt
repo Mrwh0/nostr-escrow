@@ -82,6 +82,20 @@ class OperatorInboxTest {
         .resolve("mailbox.json").also { it.toFile().deleteOnExit() }
 
     @Test
+    fun registrationOnlyReusesAnExactSignedOperatorInboxList() {
+        fun signed(vararg urls: String) = EventFactory.createSignedEvent(operator.pub(), 10050, "", {
+            urls.forEach { raw("relay", it) }
+        }) { signHashSchnorr(it, operator) }
+
+        val hosted = signed(HOSTED_INBOX)
+        assertTrue(hosted.isHostedList(operator.pub()))
+        assertFalse(hosted.isHostedList(buyer.pub()))
+        assertFalse(hosted.copy(sig = "0".repeat(128)).isHostedList(operator.pub()))
+        assertFalse(signed("wss://nostr.read-books.org").isHostedList(operator.pub()))
+        assertFalse(signed(HOSTED_INBOX, "wss://other.example").isHostedList(operator.pub()))
+    }
+
+    @Test
     fun rehearsalAcceptsOnlyThePinnedBuyerAndExactLocalListing() {
         val policy = RehearsalCatalog(buyer.pub(), seller.pub(), operator.pub(), listOf(listing))
         val salt = "ab".repeat(32)
@@ -416,7 +430,7 @@ class OperatorInboxTest {
         val ready = replies.last()
         val current = order.readReply(ready)
         assertEquals(order.rumor.id, current.validation?.reference)
-        assertEquals(coin.txid, current.settlement?.fundingTxId)
+        assertEquals(coin.txid, current.settlement?.fundingTxid)
         assertTrue(ready.content.contains("\"/fulfilled\""))
         val signed = order.signFulfillment(current, ready, order.rumor, seller).message(order)
         val restarted = load()
@@ -475,7 +489,7 @@ class OperatorInboxTest {
         assertEquals(null, bot.releasePreview(id, null))
         val preview = assertNotNull(bot.releasePreview(id, coin))
         assertEquals(order.agentAddresses?.seller, preview.destination)
-        assertEquals(2400L, preview.feeSat + preview.sellerSat)
+        assertEquals(2400L, preview.feeSat + preview.payoutSat)
         val fulfillment = EscrowCommand.create(EscrowAction.FULFILLED, id, preview.revision)
         val declaration = fulfillment.chatMessage(seller.pub(), operator.pub(), buyer.pub(), "/fulfilled")
         val notices = bot.outbox().filter { it.tags.single()[1] == buyer.pub() }
@@ -515,7 +529,7 @@ class OperatorInboxTest {
         val contribution = signed.message(order)
         assertTrue(contribution.content.contains("\"InitiatorNonce\""))
         assertFalse(contribution.content.contains("\"Commands\""))
-        val invalid = signed.copy(partialSignature = "00".repeat(32)).message(order)
+        val invalid = signed.copy(partialSig = "00".repeat(32)).message(order)
         assertFails { bot.accept(wrapMessage(seller, invalid, operator.pub())) }
         assertEquals(EscrowPhase.FUNDED, bot.csvOrders().single().phase)
         repeat(2) { bot.accept(wrapMessage(seller, contribution, operator.pub())) }

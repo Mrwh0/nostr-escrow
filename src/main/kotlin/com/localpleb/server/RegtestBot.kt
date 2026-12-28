@@ -1,5 +1,7 @@
 package com.localpleb.server
 
+import com.localpleb.shared.data.repository.RelayConfig
+import com.localpleb.shared.data.repository.selectRelayConfig
 import com.localpleb.shared.escrow.DEMO_DELAY
 import com.localpleb.shared.escrow.RegtestEscrow
 import com.localpleb.shared.escrow.RegtestQuote
@@ -123,6 +125,25 @@ internal fun startRegtestBot(network: Boolean, local: Boolean = false) {
     else runBot(directory, network, local)
 }
 
+internal fun startRemoteRegtest(inboxes: RemoteInboxes) {
+    require(!System.getenv("LOCALPLEB_OPERATOR_HOME").isNullOrBlank())
+    selectRelayConfig(RelayConfig(local = false, publicUrls = inboxes.urls))
+    val directory = stateDirectory(operatorHome)
+    withOperatorLock(directory) {
+        val core = localCore(directory)
+        core.checkNetwork()
+        val inbox = loadOperator(directory, "remote-inboxes", core)
+        inbox.reconcile(core)
+        inbox.disputeConsole(core)
+        embeddedServer(CIO, host = "127.0.0.1", port = BOT_PORT) {
+            escrowRoutes("remote-inboxes-regtest")
+            nostrWorkers(inbox, remote = inboxes)
+            fundingWorker(inbox, core)
+            regtestRoutes(inbox, core)
+        }.start(wait = true)
+    }
+}
+
 // FileChannel and Python lockf use the same POSIX record lock on Linux.
 internal fun withOperatorLock(directory: Path, action: () -> Unit) {
     FileChannel.open(directory.resolve("operator.lock"), StandardOpenOption.CREATE,
@@ -133,7 +154,7 @@ internal fun withOperatorLock(directory: Path, action: () -> Unit) {
     }
 }
 
-private fun localCore(directory: Path): RegtestMonitor {
+internal fun localCore(directory: Path): RegtestMonitor {
     val coreData = System.getenv("LOCALPLEB_CORE_DATADIR")?.let { Path.of(it) } ?: directory
     val cli = Path.of(System.getenv("BITCOIN_BIN") ?: "build/escrow-core/bin").resolve("bitcoin-cli")
     return RegtestMonitor(cli, coreData)
