@@ -9,8 +9,8 @@ plugins {
 kotlin { jvmToolchain(21) }
 application { mainClass.set("com.localpleb.server.ApplicationKt") }
 
-val lepVersion = "0.1.0-regtest.29"
-val lepHash = "d35b7c28a789eb6179a1b1ede505cb08eedbc1bb3c00eeb788228654a1434b67"
+val lepVersion = "0.1.0-regtest.31"
+val lepHash = "105a1c6ec96140f3239d7453ec0784f5111d90c5f849aa41a8a9a8e51cf42d77"
 
 dependencies {
     implementation("org.localpleb:lep-protocol-jvm:$lepVersion")

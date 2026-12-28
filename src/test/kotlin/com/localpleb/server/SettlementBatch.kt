@@ -94,7 +94,7 @@ internal class SettlementBatch(
     suspend fun run(relay: PrivateV6Relay) = coroutineScope {
         val orders = List(4) {
             val draft = OrderRequest.create(buyer.pub(), operator.pub(), listing, true)
-            journal.initiate(draft, asyncV6 = true)
+            journal.initiate(draft, asyncV6 = true).also { assertEquals(draft.orderId, it.orderId) }
         }
         var bot = open()
         bot.submit(buyer, orders.map { it.rumor })
@@ -133,7 +133,7 @@ internal class SettlementBatch(
         bot.submit(buyer, refunds.mapIndexed { i, release -> release.message(orders[i + 2]) })
         bot.refresh(core)
         val transport = NostrRelayRepositoryImpl(NostrDataSource(HttpClient(CIO) { install(WebSockets) }))
-        val ids = orders.map { it.rumor.id }
+        val ids = orders.map { it.orderId }
         fun approve(selected: List<String>, permissions: String = "rw-------") {
             val temp = Files.createTempFile(approvals.parent, "approval", ".tmp")
             Files.write(temp, selected)
@@ -207,7 +207,7 @@ internal class SettlementBatch(
             val limited = page().map { it.id }.toSet()
             val restored = open()
             val parents = (payouts + refunds).map { Transaction.read(it.signedTx) }
-            withdraw(parents, orders.map { checkNotNull(restored.findOrder(it.rumor.id)) })
+            withdraw(parents, orders.map { checkNotNull(restored.findOrder(it.orderId)) })
             restored.refresh(core)
             assertEquals(4, checkNotNull(restored.settlements).size)
             bot = restored

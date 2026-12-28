@@ -173,7 +173,7 @@ internal class EncryptedOrders(
         val index = loaded.orders.associateBy { it.lookup }
         check(index.size == orders.size && loaded.orders.size == orders.size)
         for (order in orders) {
-            val id = lookup(order.request.rumor.id)
+            val id = lookup(order.request.orderId)
             val item = index.getValue(id)
             check(item.revision == order.revision)
             check(open("$version:${item.sealedAt ?: base}:order:$id:${item.revision}", item.payload) == order.row())
@@ -184,7 +184,7 @@ internal class EncryptedOrders(
         require(orders.all { it.request.network == chain })
         val next = ByteArray(16).also(random::nextBytes).toHexString()
         val rows = orders.map {
-            val id = lookup(it.request.rumor.id)
+            val id = lookup(it.request.orderId)
             SealedOrder(id, it.revision, seal("$version:$next:order:$id:${it.revision}", it.row()))
         }
         val snapshot = SealedSnapshot(next, version, seal("$version:$generation:delta:$next", delta), rows)

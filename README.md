@@ -12,7 +12,7 @@ a Compose client or marketplace.
 Use JDK 21. In the separate `lep-protocol` checkout first run
 `./gradlew localRelease`, `sha256sum --check --strict release.sha256` and
 `./gradlew publishToMavenLocal`. This installs
-`org.localpleb:lep-protocol-jvm:0.1.0-regtest.29` locally. Then in this repo:
+`org.localpleb:lep-protocol-jvm:0.1.0-regtest.31` locally. Then in this repo:
 
 ```sh
 ./gradlew verifyLep test distZip
@@ -545,7 +545,6 @@ The workflow checks out the `Mrwh0/lep-protocol` release tag, verifies its
 release hashes and publishes to the runner's Maven Local only. The protocol
 commit must be available to the runner before pushing the mediator. The
 default GitHub token cannot read a different private repository.
-Remote CI checks out the exact `0.1.0-regtest.24` protocol commit and verifies its checksums.
 
 For the optional Android buyer / Chrome seller integration, follow the
 `Isolated Android buyer` section of `docs/plans/offline-seller-regtest-plan.md`
@@ -665,8 +664,17 @@ DMs, or an existing order. The welcome is not part of the traders' evidence.
 
 For listed trades the encrypted catalog bot can also show available
 three-person discussion in `review`. It checks the authenticated sender,
-ordered roles, network, exact listing and invitation for pre-contract
-messages. After initiation ordinary group messages use the exact order ID.
+ordered roles, network, exact listing and random `order_id` for pre-contract
+messages (`localpleb-trade-chat` = `v2:<network>:<order_id>`). Simultaneous
+purchases by the same traders have independent reviews. Discussion alone
+never reserves a contract or starts a signing round.
+
+For LEP regtest.30 and later orders, use that same customer ID in the console,
+CSV and encrypted order index. The first accepted initiation fixes the
+canonical `init_event_id` (`e` in replies); another initiation cannot
+overwrite it. A declined ID cannot be readmitted on retry. Historical
+orders still use their original event-based IDs. Upgrade all readers
+before new purchases; do not migrate stored records or run a second worker.
 The mailbox retains original encrypted wraps, up to 32 context messages per
 trader per discussion, with a separate limit of 1,500 discussions. Relay
 gaps, older clients and storage limits can leave context incomplete.

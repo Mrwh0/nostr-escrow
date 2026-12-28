@@ -143,7 +143,7 @@ internal class CombinedCatalog(
                     }
                     assertEquals("""{"networks":["regtest","testnet3"],"mode":"local-catalog"}""",
                         client.get("/health").bodyAsText())
-                    fun quote(order: OrderRequest) = "/v1/regtest/${order.rumor.id}/100000/quote"
+                    fun quote(order: OrderRequest) = "/v1/regtest/${order.orderId}/100000/quote"
                     assertEquals(HttpStatusCode.OK, client.get(quote(regOrder)).status)
                     assertEquals(HttpStatusCode.NotFound, client.get(quote(testOrder)).status)
                 }
@@ -152,8 +152,8 @@ internal class CombinedCatalog(
                 checkOrders(local, publicTest)
                 local.refresh(core)
                 val approvals = reg.resolve("regtest-bot/rating-orders.txt")
-                assertEquals(emptyMap(), local.approvedRatings(regOrder.rumor.id, approvals))
-                assertFailsWith<IllegalArgumentException> { local.approvedRatings(testOrder.rumor.id, approvals) }
+                assertEquals(emptyMap(), local.approvedRatings(regOrder.orderId, approvals))
+                assertFailsWith<IllegalArgumentException> { local.approvedRatings(testOrder.orderId, approvals) }
                 assertTrue(local.canPublishRatings)
                 assertFalse(publicTest.canPublishRatings)
             }
@@ -201,7 +201,7 @@ internal class CombinedCatalog(
             assertNull(first.readDecline(text))
             assertTrue(listOf("e", refused.rumor.id) in text.tags)
             assertFalse(OrderRequest.isUpdate(text))
-            assertNull(local.findOrder(refused.rumor.id))
+            assertNull(local.findOrder(refused.orderId))
         }
         withCatalogBot(reg, test, catalog, core, explorer) { local, _ ->
             val previous = local.outbox()
@@ -214,7 +214,7 @@ internal class CombinedCatalog(
             assertEquals(32, local.csvOrders().size)
             val overflow = request(buyer)
             local.accept(wrapMessage(buyer, overflow.rumor, operator.pub()))
-            assertNull(local.findOrder(overflow.rumor.id))
+            assertNull(local.findOrder(overflow.orderId))
             assertEquals(32, local.csvOrders().size)
         }
     }
@@ -223,14 +223,14 @@ internal class CombinedCatalog(
         val desks = listOf(local to core, test to explorer)
         for ((inbox, order) in listOf(local to regOrder, test to testOrder)) {
             assertEquals(operator.pub(), inbox.operator)
-            assertEquals(order.rumor.id, inbox.csvOrders().single().request.rumor.id)
+            assertEquals(order.orderId, inbox.csvOrders().single().request.orderId)
             assertEquals(2, inbox.outbox().size)
-            assertEquals("No verified trader settlement", routeDispute(desks, "settlement ${order.rumor.id}"))
+            assertEquals("No verified trader settlement", routeDispute(desks, "settlement ${order.orderId}"))
         }
-        assertNull(local.findOrder(testOrder.rumor.id))
-        assertNull(test.findOrder(regOrder.rumor.id))
+        assertNull(local.findOrder(testOrder.orderId))
+        assertNull(test.findOrder(regOrder.orderId))
         assertFailsWith<NoSuchElementException> { routeDispute(desks, "settlement unknown") }
-        assertFailsWith<IllegalArgumentException> { routeDispute(desks + desks, "settlement ${testOrder.rumor.id}") }
+        assertFailsWith<IllegalArgumentException> { routeDispute(desks + desks, "settlement ${testOrder.orderId}") }
     }
 
     private fun exchange(local: OperatorInbox, test: OperatorInbox, server: PrivateV6Relay) = runBlocking {

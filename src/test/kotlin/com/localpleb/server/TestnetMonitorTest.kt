@@ -23,6 +23,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class TestnetMonitorTest {
     private val chain = BitcoinNetwork.TESTNET3
@@ -85,11 +86,12 @@ class TestnetMonitorTest {
         try {
             var bot = restart()
             assertNull(reputationWorker(bot, socket.resolve("rating-orders.txt"),
-                configured = order.rumor.id, separateIssuer = false))
+                configured = order.orderId, separateIssuer = false))
             fun send(key: PrivateKey, message: NostrEnvelope) = bot.accept(wrapMessage(key, message, operator.pub()))
             fun latest(key: PrivateKey) = assertNotNull(handleKind1059EventFull(
                 bot.outbox().last { it.tags.single()[1] == key.pub() }, key))
-            val regOrder = journal.initiate(draft, true)
+            val regOrder = journal.initiate(OrderRequest.create(buyer.pub(), operator.pub(), listing, true), true)
+            assertTrue(regOrder.orderId != order.orderId)
             assertFails { send(buyer, regOrder.rumor) }
             val regSocket = Files.createTempDirectory("lep-reg-")
             fixture("init", regSocket.toString(), operator.pub(), network = BitcoinNetwork.REGTEST)
@@ -100,18 +102,26 @@ class TestnetMonitorTest {
                 val desks = listOf(local to core, bot to monitor)
                 val history = listOf(order, regOrder).map { wrapMessage(buyer, it.rumor, operator.pub()) }
                 for ((inbox, _) in desks) inbox.replayHistory(history + history)
-                assertEquals(regOrder.rumor.id, local.csvOrders().single().request.rumor.id)
-                assertEquals(order.rumor.id, bot.csvOrders().single().request.rumor.id)
+                assertEquals(regOrder.orderId, local.csvOrders().single().request.orderId)
+                assertEquals(order.orderId, bot.csvOrders().single().request.orderId)
                 for (request in listOf(order, regOrder)) {
-                    assertEquals("No verified trader settlement", routeDispute(desks, "settlement ${request.rumor.id}"))
+                    assertEquals("No verified trader settlement", routeDispute(desks, "settlement ${request.orderId}"))
                 }
                 assertFails { routeDispute(desks, "settlement unknown") }
-                assertFails { routeDispute(desks + desks, "settlement ${order.rumor.id}") }
+                assertFails { routeDispute(desks + desks, "settlement ${order.orderId}") }
             } finally {
                 fixture("stop", regSocket.toString(), network = BitcoinNetwork.REGTEST)
                 regSocket.toFile().deleteRecursively()
             }
             val contract = order.readReply(latest(buyer))
+            val conflict = journal.initiate(draft.draftFor(chain), true)
+            assertEquals(order.orderId, conflict.orderId)
+            assertTrue(order.initEventId != conflict.initEventId)
+            val pending = bot.outbox()
+            bot = restart()
+            send(buyer, conflict.rumor)
+            assertEquals(pending, bot.outbox())
+            assertEquals(order.initEventId, bot.findOrder(order.orderId)?.initEventId)
             assertEquals(chain.genesis, contract.genesis)
             paths["/blocks/tip/hash"] = "aa".repeat(32)
             assertFails { bot.refresh(monitor) }

@@ -171,7 +171,7 @@ internal class TestnetMonitor(private val request: (String, String?) -> String =
         }.toMap()
 
     override fun inspectTraderSpend(order: OrderRequest, receipt: RegtestReceipt, height: Int, txid: String): String {
-        val id = order.rumor.id
+        val id = order.orderId
         val result = traderSettlements(mapOf(id to (order to receipt))).getValue(id)
         require(result.notice.txid == txid && result.notice.traderProof?.height == height)
         return result.display(order)
