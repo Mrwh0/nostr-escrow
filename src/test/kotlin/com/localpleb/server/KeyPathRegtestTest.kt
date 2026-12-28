@@ -456,6 +456,29 @@ class KeyPathRegtestTest {
     }
 
     @Test
+    fun multiSellerRatingPilot() {
+        val nak = System.getenv("NAK_BIN")
+        assumeTrue(!nak.isNullOrBlank() && System.getenv("LOCALPLEB_PG_TEST") == "1")
+        val fixture = System.getenv("LOCALPLEB_RATINGS_FIXTURE")?.takeIf { it.isNotBlank() }?.let { Path.of(it) }
+        val pilot = fixture?.let {
+            require(it.fileName.toString() == "ratings-market")
+            readIdentity(it.resolve("demo-issuer.env"))
+        } ?: operator
+        try {
+            withNode { core, miner ->
+                withMailbox(pilot.pub()) { socket ->
+                    PrivateV6Relay(requireNotNull(nak)).use { market ->
+                        market.seed(emptyList())
+                        RatingPilot(core, miner, socket, pilot, buyer, seller, ::rpc).run(market, fixture)
+                    }
+                }
+            }
+        } finally {
+            pilot.value.fill(0)
+        }
+    }
+
+    @Test
     fun asyncV6DisputedRefundAfterPostgresRestart() = encryptedCycle(direct = false, asyncV6 = true, refund = true)
 
     @Test
@@ -600,9 +623,9 @@ class KeyPathRegtestTest {
         check(process.waitFor(30, TimeUnit.SECONDS) && process.exitValue() == 0)
     }
 
-    private suspend fun withMailbox(block: suspend (Path) -> Unit) {
+    private suspend fun withMailbox(mediator: String = operator.pub(), block: suspend (Path) -> Unit) {
         val socket = Files.createTempDirectory("lp-vault-")
-        fixture("init", socket.toString(), operator.pub())
+        fixture("init", socket.toString(), mediator)
         try {
             block(socket)
         } finally {
@@ -1013,21 +1036,38 @@ class KeyPathRegtestTest {
                             e(id)
                             raw("localpleb-regtest-chat", "v1")
                             order.listing?.let { subject(it.id) }
+                            raw("client-id", "9")
                         })
                     val first = evidence(opener, if (missingRelease) "Delivered, awaiting release" else "Not received")
+                    if (checkDiscussion) {
+                        val before = bot.review(id, award)
+                        assertEquals(setOf("Collect on Friday", "Agreed"), before.discussion.map { it.content }.toSet())
+                        assertTrue(before.evidence.isEmpty())
+                        assertTrue(!before.display().contains("Older discussion") && !before.display().contains("Other DM"))
+                        send(buyer, EventFactory.createUnsignedEvent(buyer.pub(), order.rumor.kind, "Not received yet", {
+                            order.members.sorted().forEach { p(it) }
+                            e(id)
+                            raw("localpleb-regtest-chat", "v1")
+                            subject(requireNotNull(order.listing).id)
+                            raw("client-id", "8")
+                        }))
+                        assertTrue(before.token != bot.review(id, award).token)
+                    }
                     send(opener, first)
                     send(opener, first)
                     val initial = bot.review(id, award)
                     assertEquals(1, initial.evidence.size)
                     if (checkDiscussion) {
-                        assertEquals(setOf("Collect on Friday", "Agreed"), initial.discussion.map { it.content }.toSet())
-                        assertEquals(2, initial.discussion.size)
+                        assertEquals(setOf("Collect on Friday", "Agreed", "Not received yet"),
+                            initial.discussion.map { it.content }.toSet())
+                        assertEquals(3, initial.discussion.size)
                     }
                     if (asyncV6 && award) send(buyer, evidence(buyer, "Still awaiting delivery"))
                     else send(seller, evidence(seller, "Delivery record"))
                     bot = restart()
                     val review = bot.review(id, award)
                     assertEquals(2, review.evidence.size)
+                    if (checkDiscussion) assertEquals(initial.discussion.map { it.id }, review.discussion.map { it.id })
                     val outcome = if (award) "refund" else "payout"
                     assertTrue(bot.disputeCommand("review $id $outcome").contains(review.token))
                     rpc("generatetoaddress", "142", miner)

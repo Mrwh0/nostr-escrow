@@ -18,7 +18,8 @@ private val productJson = Json { ignoreUnknownKeys = true }
 internal data class RehearsalCatalog(
     val buyer: String, val seller: String, val operator: String, val listings: List<NostrEnvelope>,
     val directLimitSat: Long = 0,
-    val genericRegtestSince: Long? = null
+    val genericRegtestSince: Long? = null,
+    val regtestSellers: Map<String, List<NostrEnvelope>> = emptyMap()
 ) {
     init {
         require(listings.size in 1..10 && listings.distinctBy { it.id }.size == listings.size)
@@ -30,6 +31,15 @@ internal data class RehearsalCatalog(
             if (it.pubkey == buyer) require(productJson.decodeFromString<ProductContent>(it.content).authorFunds == true)
             OrderRequest.create(buyer, operator, it, agent = true, counterparty = seller)
         }
+        require(regtestSellers.size <= 20)
+        for ((author, products) in regtestSellers) {
+            require(author !in listOf(buyer, seller, operator))
+            require(products.size in 1..10 && products.distinctBy { it.id }.size == products.size)
+            products.forEach {
+                require(it.pubkey == author)
+                OrderRequest.create(buyer, operator, it, agent = true)
+            }
+        }
     }
 
     private fun current(order: OrderRequest, now: Long) =
@@ -37,8 +47,12 @@ internal data class RehearsalCatalog(
             !order.expired(now) && !order.order.exampleAmount
 
     fun accepts(order: OrderRequest, now: Long = Clock.System.now().epochSeconds): Boolean {
-        if (!current(order, now) || order.initiator != buyer || order.counterparty != seller) return false
-        val listing = order.listing ?: return order.order.sats in 1L..directLimitSat
+        if (!current(order, now) || order.initiator != buyer) return false
+        val listing = order.listing ?: return order.counterparty == seller && order.order.sats in 1L..directLimitSat
+        if (order.counterparty != seller) {
+            return order.asyncV6 && order.network == BitcoinNetwork.REGTEST &&
+                regtestSellers[order.counterparty].orEmpty().any { it.id == listing.id }
+        }
         if (listing.pubkey == buyer && !order.asyncV6) return false
         // OrderRequest.parse verifies the listing signature and reconstructs the exact terms.
         return listings.any { it.id == listing.id }
@@ -63,6 +77,8 @@ internal data class RehearsalCatalog(
         val now = Clock.System.now().epochSeconds
         if (createdAt > now + 60) return false
         if (thread.members == listOf(buyer, seller, operator) && listings.any { it.id == thread.listing }) return true
+        if (thread.network == BitcoinNetwork.REGTEST && thread.members.first() == buyer &&
+            thread.members.last() == operator && regtestSellers[thread.members[1]].orEmpty().any { it.id == thread.listing }) return true
         val start = genericRegtestSince ?: return false
         return thread.network == BitcoinNetwork.REGTEST && now >= start && createdAt >= start
     }

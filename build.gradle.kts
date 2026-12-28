@@ -46,12 +46,14 @@ tasks.processResources { from("scripts/merge_orders.sql") }
 tasks.test {
     val browserClient = providers.environmentVariable("LOCALPLEB_WASM_CLIENT").orElse("")
     val buyer = providers.environmentVariable("LOCALPLEB_ANDROID_BUYER").orElse("")
+    val ratings = providers.environmentVariable("LOCALPLEB_RATINGS_FIXTURE").orElse("")
+    inputs.property("ratingsFixture", ratings.map { it.isNotBlank() })
     inputs.property("androidBuyer", buyer)
     useJUnit {
         if (buyer.get().isBlank()) excludeCategories("com.localpleb.server.PhysicalBuyer")
     }
     inputs.property("wasmClient", browserClient)
-    outputs.upToDateWhen { browserClient.get().isEmpty() }
+    outputs.upToDateWhen { browserClient.get().isEmpty() && ratings.get().isBlank() }
     systemProperty("localpleb.testClasspath", classpath.asPath)
     for (name in listOf("LOCALPLEB_PG_TEST", "LOCALPLEB_CORE_TEST", "BITCOIN_BIN", "NAK_BIN")) {
         inputs.property(name, providers.environmentVariable(name).orElse(""))

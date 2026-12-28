@@ -1,5 +1,6 @@
 package com.localpleb.server
 
+import com.localpleb.shared.bitcoin.BitcoinNetwork
 import com.localpleb.shared.crypto.generateRandomKeyPair
 import com.localpleb.shared.crypto.secp.PrivateKey
 import com.localpleb.shared.crypto.signHashSchnorr
@@ -442,6 +443,29 @@ class OperatorInboxTest {
     }
 
     @Test
+    fun additionalSellersArePinnedToTheirOwnRegtestV6Listings() {
+        val extra = generateRandomKeyPair().first
+        fun product(name: String) = EventFactory.createSignedEvent(extra.pub(), 30018,
+            """{"id":"p","stall_id":"s","name":"$name","currency":"SAT","price":100000}"""
+        ) { signHashSchnorr(it, extra) }
+        val signed = product("Tea")
+        val base = RehearsalCatalog(buyer.pub(), seller.pub(), operator.pub(), listOf(listing), 100000)
+        val policy = base.copy(regtestSellers = mapOf(extra.pub() to listOf(signed)))
+        val draft = OrderRequest.create(buyer.pub(), operator.pub(), signed, true)
+        val order = newPrecommittedOrder(draft, true)
+        assertFalse(base.accepts(order))
+        assertTrue(policy.accepts(order))
+        assertFalse(policy.accepts(newPrecommittedOrder(draft.draftFor(BitcoinNetwork.TESTNET3), true)))
+        assertFalse(policy.accepts(newPrecommittedOrder(draft)))
+        assertFalse(policy.accepts(newPrecommittedOrder(
+            OrderRequest.create(buyer.pub(), operator.pub(), product("Coffee"), true), true)))
+        assertFalse(policy.accepts(newPrecommittedOrder(
+            OrderRequest.direct(buyer.pub(), extra.pub(), operator.pub(), 100000, "Tea"), true)))
+        assertFails { base.copy(regtestSellers = mapOf(extra.pub() to listOf(listing))) }
+        assertFails { base.copy(regtestSellers = mapOf(extra.pub() to listOf(signed.copy(sig = "00".repeat(64))))) }
+    }
+
+    @Test
     fun directOrdersRequireExplicitCatalogLimit() {
         val catalog = RehearsalCatalog(buyer.pub(), seller.pub(), operator.pub(), listOf(listing))
         val order = newPrecommittedOrder(OrderRequest.direct(buyer.pub(), seller.pub(), operator.pub(), 7500, "Delivery"))
@@ -451,13 +475,14 @@ class OperatorInboxTest {
     }
 
     private fun newPrecommittedOrder(
-        draft: OrderRequest = OrderRequest.create(buyer.pub(), operator.pub(), listing, true)
+        draft: OrderRequest = OrderRequest.create(buyer.pub(), operator.pub(), listing, true),
+        asyncV6: Boolean = false
     ): OrderRequest {
         val journal = object : NonceJournal {
             override suspend fun insert(binding: String, seed: ByteArray) = Unit
             override suspend fun take(binding: String): ByteArray = error("No initiator signature")
         }
-        return runBlocking { journal.initiate(draft) }
+        return runBlocking { journal.initiate(draft, asyncV6) }
     }
 
     @Test

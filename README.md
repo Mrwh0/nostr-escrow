@@ -21,6 +21,24 @@ python3 -B scripts/test_encrypted_orders.py
 
 ## Remote inboxes with disconnected Regtest
 
+Build and run Gobot from this checkout. For an existing hosted operator
+with disconnected Core already running:
+
+```sh
+./gradlew verifyLep installDist
+sh scripts/start_gobot.sh
+curl -fsS http://127.0.0.1:8788/health
+```
+
+The launcher uses `~/.local/share/nostr-escrow/hosted` by default, not
+the old standalone operator or a Gradle cache. It expects the existing
+encrypted operator home, `catalog.json`, `bin/bitcoin-cli` and `core/`
+(the parent of the running node's `regtest/`, or a link to that parent).
+Override those paths with the variables below. It verifies storage and
+authenticated reads before starting `screen -r escrow-bot`. Allow a few
+seconds for `remote-inboxes-regtest` health. Do not rebuild the installation
+while its worker is running. Keep private state and backups outside Git.
+
 Gobot welcomes both traders on the first live message in a new mediated
 listing chat. Its two encrypted copies and the incoming wrap are saved
 together. No greetings for private DMs, old history or active contracts.
@@ -153,6 +171,11 @@ can observe address queries and can misreport inclusion. API errors are
 not confirmations. If broadcasting times out, inspect the original txid;
 do not create a replacement order. Running beside Core with loopback RPC
 is a planned alternative, not part of this mode.
+
+The optional `regtestSellers` catalog maps up to 20 additional seller
+public keys (hex) to 1-10 signed products each. These approvals only cover
+the exact seller-last Regtest listings with the pinned initiator, not
+direct orders, older protocols or Testnet3.
 
 ## Generic Regtest admissions (opt-in)
 
@@ -380,6 +403,16 @@ for the same issuer and marketplace.
 
 ### Standalone v6 marketplace ratings (opt-in Regtest)
 
+`KeyPathRegtestTest.multiSellerRatingPilot` runs a separate exercise using
+fresh Core, encrypted PostgreSQL and a temporary relay. By default it uses
+fresh traders. The optional `LOCALPLEB_RATINGS_FIXTURE` points only to
+LocalPleb's disposable `ratings-market` test directory (20 BIP-39 test
+clients, signed NIP-15 events and the test mediator's `demo-issuer.env`
+with its matching `demo-issuer.pub` hex key). Never point it at user accounts or set
+it on a running service. `LOCALPLEB_RATING_EXTRA` selects 0-10 additional
+payouts. The test exports a full signed seller snapshot after checking
+reversal and reinstatement; it does not contact a live marketplace.
+
 Use the same operator identity, home, private relay and disconnected Core as
 dispatch. `pilot.json` is a JSON array of 1–32 local v6 policy objects
 (`{"terms": ...}`). The terms identify the orders; the current attempt and
@@ -391,9 +424,8 @@ bin/nostr-escrow --ratings-regtest-v6 pilot.json 17879
 ```
 
 This previews the aggregate locally. To publish, set `LOCALPLEB_RATING_ORDERS`
-to the exact comma-separated order IDs and `LOCALPLEB_RATING_IDENTITY_FILE`
-to a separate owner-only issuer file. This older one-shot tool does not
-feed clients following the mediator's identity. Never reuse an issuer with
+to the exact comma-separated order IDs and leave `LOCALPLEB_RATING_IDENTITY_FILE`
+unset. The mediator signs under the operator lock. Never reuse an issuer with
 another pilot: each batch replaces that issuer's entire snapshot.
 
 ```sh
@@ -604,8 +636,8 @@ For the existing LocalPleb development node, use:
 
 ```sh
 export LOCALPLEB_OPERATOR_HOME="$HOME/.local/share/nostr-escrow"
-export LOCALPLEB_CORE_DATADIR="$HOME/localplebKMP/.gradle/regtest-bot"
-export BITCOIN_BIN="$HOME/localplebKMP/build/escrow-core/bin"
+export LOCALPLEB_CORE_DATADIR=/path/to/disconnected-core
+export BITCOIN_BIN=/path/to/bitcoin/bin
 python3 scripts/migrate_postgres.py --start
 python3 scripts/migrate_postgres.py --verify
 ```
@@ -625,6 +657,23 @@ The local relay mode requires encrypted PostgreSQL. Do not enable Screen
 logging: `review ORDER_ID refund|payout` displays private evidence. Use
 `history ORDER_ID` for references. An `award` is a real operator decision,
 not a preview. Never accept one from incoming relay text.
+
+Gobot welcomes both traders on the first live message in a new mediated
+listing chat. Its two encrypted copies and the incoming wrap are saved
+together. The operator does not greet old history on startup, private
+DMs, or an existing order. The welcome is not part of the traders' evidence.
+
+For listed trades the encrypted catalog bot can also show available
+three-person discussion in `review`. It checks the authenticated sender,
+ordered roles, network, exact listing and invitation for pre-contract
+messages. After initiation ordinary group messages use the exact order ID.
+The mailbox retains original encrypted wraps, up to 32 context messages per
+trader per discussion, with a separate limit of 1,500 discussions. Relay
+gaps, older clients and storage limits can leave context incomplete.
+The review token covers context IDs as well as formal evidence. Group chat
+is untrusted testimony, not a command, proof of delivery or consent. It
+does not replace the explicit `/evidence` required for an award. Never
+export private messages to an external reviewer without authorization.
 
 For a v5 spend broadcast by the traders, use `settlement ORDER_ID` in the
 local console. Startup and the funding worker check missing deposits against
