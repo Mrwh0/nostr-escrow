@@ -1,5 +1,6 @@
 package com.localpleb.server
 
+import com.localpleb.shared.bitcoin.BitcoinNetwork
 import com.localpleb.shared.crypto.generateRandomKeyPair
 import com.localpleb.shared.crypto.secp.PrivateKey
 import com.localpleb.shared.crypto.signHashSchnorr
@@ -82,6 +83,20 @@ class OperatorInboxTest {
         .resolve("mailbox.json").also { it.toFile().deleteOnExit() }
 
     @Test
+    fun registrationOnlyReusesAnExactSignedOperatorInboxList() {
+        fun signed(vararg urls: String) = EventFactory.createSignedEvent(operator.pub(), 10050, "", {
+            urls.forEach { raw("relay", it) }
+        }) { signHashSchnorr(it, operator) }
+
+        val hosted = signed(HOSTED_INBOX)
+        assertTrue(hosted.isHostedList(operator.pub()))
+        assertFalse(hosted.isHostedList(buyer.pub()))
+        assertFalse(hosted.copy(sig = "0".repeat(128)).isHostedList(operator.pub()))
+        assertFalse(signed("wss://nostr.read-books.org").isHostedList(operator.pub()))
+        assertFalse(signed(HOSTED_INBOX, "wss://other.example").isHostedList(operator.pub()))
+    }
+
+    @Test
     fun rehearsalAcceptsOnlyThePinnedBuyerAndExactLocalListing() {
         val policy = RehearsalCatalog(buyer.pub(), seller.pub(), operator.pub(), listOf(listing))
         val salt = "ab".repeat(32)
@@ -131,6 +146,19 @@ class OperatorInboxTest {
         assertFails { policy.copy(listings = listOf(wanted("SELL_FOR_BTC"))) }
         assertFails { policy.copy(listings = listOf(wanted("BUY_WITH_BTC", operator))) }
         assertFails { policy.copy(listings = listOf(item.copy(sig = "00".repeat(64)))) }
+        val unlisted = order(wanted("SELL_BTC"), generateRandomKeyPair().first.pub())
+        val created = unlisted.rumor.createdAt
+        val open = policy.copy(genericRegtestSince = created)
+        assertFails { policy.copy(genericRegtestSince = 0) }
+        assertFalse(policy.genericOpen(unlisted))
+        assertFalse(open.copy(genericRegtestSince = created + 1).genericOpen(unlisted, created + 2))
+        assertFalse(open.genericOpen(unlisted, created + 86400))
+        assertTrue(open.genericOpen(unlisted, created) && open.genericTerms(unlisted, created))
+        assertTrue(open.genericTerms(order(item)))
+        assertFalse(open.genericTerms(order(legacy)))
+        assertFalse(open.genericTerms(order(listing, async = false)))
+        assertFalse(open.copy(operator = generateRandomKeyPair().first.pub()).genericTerms(unlisted))
+        assertFails { order(listing.copy(content = listing.content.replace("2400", "2500"))) }
         Unit
     }
 
@@ -403,7 +431,7 @@ class OperatorInboxTest {
         val ready = replies.last()
         val current = order.readReply(ready)
         assertEquals(order.rumor.id, current.validation?.reference)
-        assertEquals(coin.txid, current.settlement?.fundingTxId)
+        assertEquals(coin.txid, current.settlement?.fundingTxid)
         assertTrue(ready.content.contains("\"/fulfilled\""))
         val signed = order.signFulfillment(current, ready, order.rumor, seller).message(order)
         val restarted = load()
@@ -412,6 +440,29 @@ class OperatorInboxTest {
         val last = restarted.outbox().last { it.tags.single()[1] == buyer.pub() }
         val update = order.readReply(assertNotNull(handleKind1059EventFull(last, buyer)))
         assertEquals(signed.id, update.validation?.reference)
+    }
+
+    @Test
+    fun additionalSellersArePinnedToTheirOwnRegtestV6Listings() {
+        val extra = generateRandomKeyPair().first
+        fun product(name: String) = EventFactory.createSignedEvent(extra.pub(), 30018,
+            """{"id":"p","stall_id":"s","name":"$name","currency":"SAT","price":100000}"""
+        ) { signHashSchnorr(it, extra) }
+        val signed = product("Tea")
+        val base = RehearsalCatalog(buyer.pub(), seller.pub(), operator.pub(), listOf(listing), 100000)
+        val policy = base.copy(regtestSellers = mapOf(extra.pub() to listOf(signed)))
+        val draft = OrderRequest.create(buyer.pub(), operator.pub(), signed, true)
+        val order = newPrecommittedOrder(draft, true)
+        assertFalse(base.accepts(order))
+        assertTrue(policy.accepts(order))
+        assertFalse(policy.accepts(newPrecommittedOrder(draft.draftFor(BitcoinNetwork.TESTNET3), true)))
+        assertFalse(policy.accepts(newPrecommittedOrder(draft)))
+        assertFalse(policy.accepts(newPrecommittedOrder(
+            OrderRequest.create(buyer.pub(), operator.pub(), product("Coffee"), true), true)))
+        assertFalse(policy.accepts(newPrecommittedOrder(
+            OrderRequest.direct(buyer.pub(), extra.pub(), operator.pub(), 100000, "Tea"), true)))
+        assertFails { base.copy(regtestSellers = mapOf(extra.pub() to listOf(listing))) }
+        assertFails { base.copy(regtestSellers = mapOf(extra.pub() to listOf(signed.copy(sig = "00".repeat(64))))) }
     }
 
     @Test
@@ -424,13 +475,14 @@ class OperatorInboxTest {
     }
 
     private fun newPrecommittedOrder(
-        draft: OrderRequest = OrderRequest.create(buyer.pub(), operator.pub(), listing, true)
+        draft: OrderRequest = OrderRequest.create(buyer.pub(), operator.pub(), listing, true),
+        asyncV6: Boolean = false
     ): OrderRequest {
         val journal = object : NonceJournal {
             override suspend fun insert(binding: String, seed: ByteArray) = Unit
             override suspend fun take(binding: String): ByteArray = error("No initiator signature")
         }
-        return runBlocking { journal.initiate(draft) }
+        return runBlocking { journal.initiate(draft, asyncV6) }
     }
 
     @Test
@@ -462,7 +514,7 @@ class OperatorInboxTest {
         assertEquals(null, bot.releasePreview(id, null))
         val preview = assertNotNull(bot.releasePreview(id, coin))
         assertEquals(order.agentAddresses?.seller, preview.destination)
-        assertEquals(2400L, preview.feeSat + preview.sellerSat)
+        assertEquals(2400L, preview.feeSat + preview.payoutSat)
         val fulfillment = EscrowCommand.create(EscrowAction.FULFILLED, id, preview.revision)
         val declaration = fulfillment.chatMessage(seller.pub(), operator.pub(), buyer.pub(), "/fulfilled")
         val notices = bot.outbox().filter { it.tags.single()[1] == buyer.pub() }
@@ -502,7 +554,7 @@ class OperatorInboxTest {
         val contribution = signed.message(order)
         assertTrue(contribution.content.contains("\"InitiatorNonce\""))
         assertFalse(contribution.content.contains("\"Commands\""))
-        val invalid = signed.copy(partialSignature = "00".repeat(32)).message(order)
+        val invalid = signed.copy(partialSig = "00".repeat(32)).message(order)
         assertFails { bot.accept(wrapMessage(seller, invalid, operator.pub())) }
         assertEquals(EscrowPhase.FUNDED, bot.csvOrders().single().phase)
         repeat(2) { bot.accept(wrapMessage(seller, contribution, operator.pub())) }

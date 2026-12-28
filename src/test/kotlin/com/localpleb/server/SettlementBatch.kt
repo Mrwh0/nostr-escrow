@@ -93,13 +93,14 @@ internal class SettlementBatch(
 
     suspend fun run(relay: PrivateV6Relay) = coroutineScope {
         val orders = List(4) {
-            journal.initiate(OrderRequest.create(buyer.pub(), operator.pub(), listing, true), asyncV6 = true)
+            val draft = OrderRequest.create(buyer.pub(), operator.pub(), listing, true)
+            journal.initiate(draft, asyncV6 = true)
         }
         var bot = open()
         bot.submit(buyer, orders.map { it.rumor })
         assertEquals(4, bot.csvOrders().size)
         assertEquals(12, bot.outbox().size)
-        assertEquals(4, orders.map { it.readReply(bot.latest(it)).mediatorNonce }.toSet().size)
+        assertEquals(4, orders.map { it.readReply(bot.latest(it)).mediatorPubnonce }.toSet().size)
         orders.forEach { rpc("sendtoaddress", it.contract().address, "0.001") }
         rpc("generatetoaddress", "1", miner)
         bot.refresh(core)

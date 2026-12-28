@@ -66,20 +66,26 @@ internal fun checkRecoveredOperator(socket: Path) {
     }
 }
 
-internal fun loadOperator(directory: Path, mode: String, core: SettlementMonitor): OperatorInbox {
+internal fun loadOperator(
+    directory: Path, mode: String, core: SettlementMonitor, home: Path = operatorHome,
+    sharedCatalog: RehearsalCatalog? = null
+): OperatorInbox {
     val secure = directory.resolve("secure-pg")
-    val encrypted = if (mode == "local-relay") {
-        EncryptedOrders(secure.toAbsolutePath(), operatorHome.resolve(".env"), core.chain)
+    val encrypted = if (mode == "local-relay" || mode == "remote-inboxes") {
+        EncryptedOrders(secure.toAbsolutePath(), home.resolve(".env"), core.chain)
     } else null
     val key = if (encrypted != null) parseIdentity(encrypted.identity())
         else readIdentity(Path.of(requireNotNull(System.getenv("ESCROW_IDENTITY_FILE")) { "Set ESCROW_IDENTITY_FILE" }))
     val mailbox = if (mode == "isolated") "mailbox.json" else "$mode-mailbox.json"
-    val catalog = if (encrypted != null) System.getenv("LOCALPLEB_${core.chain.id.uppercase()}_CATALOG")?.let {
+    val catalog = if (encrypted != null) sharedCatalog ?: System.getenv("LOCALPLEB_${core.chain.id.uppercase()}_CATALOG")?.let {
         Json.decodeFromString<RehearsalCatalog>(Files.readString(Path.of(it)))
     } else null
+    if (mode == "remote-inboxes") {
+        require(core.chain == BitcoinNetwork.REGTEST && catalog != null) { "Set LOCALPLEB_REGTEST_CATALOG" }
+    }
     return OperatorInbox(key, directory.resolve(mailbox), mode != "isolated",
-        localAgents = mode == "local-relay", settlement = core::settle, lookup = core::receipt, encrypted = encrypted,
-        recoveryOnly = mode == "local-relay" && catalog == null, catalog = catalog, chain = core.chain)
+        localAgents = encrypted != null, settlement = core::settle, lookup = core::receipt, encrypted = encrypted,
+        recoveryOnly = encrypted != null && catalog == null, catalog = catalog, chain = core.chain)
 }
 
 internal fun Application.orderSnapshotWorker(inbox: OperatorInbox, directory: Path) {

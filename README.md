@@ -12,24 +12,139 @@ a Compose client or marketplace.
 Use JDK 21. In the separate `lep-protocol` checkout first run
 `./gradlew localRelease`, `sha256sum --check --strict release.sha256` and
 `./gradlew publishToMavenLocal`. This installs
-`org.localpleb:lep-protocol-jvm:0.1.0-regtest.24` locally. Then in this repo:
+`org.localpleb:lep-protocol-jvm:0.1.0-regtest.29` locally. Then in this repo:
 
 ```sh
 ./gradlew verifyLep test distZip
 python3 -B scripts/test_encrypted_orders.py
 ```
 
-## Testnet3 (experimental)
+## Remote inboxes with disconnected Regtest
+
+Build and run Gobot from this checkout. For an existing hosted operator
+with disconnected Core already running:
+
+```sh
+./gradlew verifyLep installDist
+sh scripts/start_gobot.sh
+curl -fsS http://127.0.0.1:8788/health
+```
+
+The launcher uses `~/.local/share/nostr-escrow/hosted` by default, not
+the old standalone operator or a Gradle cache. It expects the existing
+encrypted operator home, `catalog.json`, `bin/bitcoin-cli` and `core/`
+(the parent of the running node's `regtest/`, or a link to that parent).
+Override those paths with the variables below. It verifies storage and
+authenticated reads before starting `screen -r escrow-bot`. Allow a few
+seconds for `remote-inboxes-regtest` health. Do not rebuild the installation
+while its worker is running. Keep private state and backups outside Git.
+
+Gobot welcomes both traders on the first live message in a new mediated
+listing chat. Its two encrypted copies and the incoming wrap are saved
+together. No greetings for private DMs, old history or active contracts.
+The operator review binds up to 32 authenticated messages per trader to
+the exact listing, invitation, network and ordered roles. Discussion is
+context, not authorization or a substitute for formal dispute evidence.
+
+For an existing encrypted Regtest operator, start its PostgreSQL cluster
+and disconnected Core first. Check recovery and pending deliveries before
+switching transport: the same mailbox and nonce journal are reused.
+Do not run another worker against this directory. Use an approved inbox
+set shared with the clients, for example:
+
+```sh
+export LOCALPLEB_OPERATOR_HOME=/private/regtest-home
+export LOCALPLEB_REGTEST_CATALOG=/private/regtest-policy.json
+export LOCALPLEB_CORE_DATADIR=/private/regtest-core
+export BITCOIN_BIN=/path/to/bitcoin/bin
+build/install/nostr-escrow/bin/nostr-escrow --check-localpleb-inbox --auth-reads
+```
+
+This one-shot check validates the disconnected chain, catalog identity,
+encrypted mailbox and empty outbox, then authenticates a recipient read.
+It verifies the operator's current signed list or signs a preview in memory.
+It does not publish, process orders or start the settlement worker.
+
+Only if the operator chooses to publicly advertise the hosted inbox, run
+`--publish-localpleb-inbox <operator-hex-pubkey> --auth-reads` on the same
+binary. This signs a public kind 10050 with a single `relay` tag. It verifies
+the stored event, skips an identical list and refuses a different one.
+It does not update other providers. Before starting the worker, the optional
+`--check-localpleb-delivery <wrap-id> --auth-reads` verifies a prearranged
+`LocalPleb delivery check` message in the newest 200 wraps from the
+configured buyer, with exactly the three catalog participants as `p` tags.
+It prints only the verified rumor ID, not message contents, and never
+processes orders. After registration, start the worker:
+
+```sh
+build/install/nostr-escrow/bin/nostr-escrow --regtest-bot --localpleb-inbox --auth-reads
+```
+
+This requires a signed kind 10050 list for each participant, including
+the operator. Only configured, advertised destinations are eligible.
+Startup does not publish an inbox list. `--auth-reads` explicitly authorizes
+the encrypted operator to answer NIP-42 on its own recipient subscriptions
+at `wss://nostr.read-books.org/inbox` only, including history pages and
+reconnects. It never authenticates anonymous writes. The alternative
+`--regtest-bot --remote-inboxes` accepts a comma-separated list in
+`LOCALPLEB_REMOTE_INBOXES` for other providers without authenticated reads.
+The HTTP monitor is not a Nostr relay. This
+mode does not start Testnet3, a reputation publisher or a local relay.
+
+## One mediator for Regtest and Testnet3
+
+LocalPleb's `scripts/start_local_escrow.sh` uses `--catalog-bot --local-relay`.
+The operator runs one process with one Nostr identity, one offline catalog,
+one NIP-17 subscription and one paced sender. There is no extra chat for
+disputes. By default new requests must match the signed network and catalog. Later
+messages refer to orders in that network's encrypted mailbox.
+
+Build `./gradlew installDist`. Use two **different** private operator homes,
+each with its own encryption keys, PostgreSQL cluster and nonce journal.
+For new installations only, initialize each encrypted mailbox with the same
+test Nostr identity file, following the network-specific instructions below.
+Never replace an existing identity or copy one chain's database to the other.
+If existing identities differ, keep operating those mailboxes separately.
+
+Start or resume both encrypted clusters, disconnected Regtest Core and the
+local relay with the signed kind-10050 inbox announcements. Then run:
+
+```sh
+export LOCALPLEB_OPERATOR_HOME=/private/regtest-home
+export LOCALPLEB_TESTNET3_HOME=/private/testnet3-home
+export LOCALPLEB_CATALOG=/private/catalog-policy.json
+export LOCALPLEB_CORE_DATADIR=/private/core-data
+export BITCOIN_BIN=/path/to/core/bin
+build/install/nostr-escrow/bin/nostr-escrow --catalog-bot --local-relay
+```
+
+The shared policy uses the [Regtest catalog format](#regtest). Only include
+listings and direct-order limits approved for **both** test networks. The
+combined command does not merge per-chain catalog files. It acquires both
+maintenance locks, checks the two encrypted identities against the catalog
+and reconciles both chains before serving. Both chains must be available
+at startup. Testnet3 uses Blockstream; see the privacy notes below.
+
+`GET http://127.0.0.1:8788/health` reports `local-catalog` and both network
+names after startup, not live chain freshness. HTTP quotes, previews, status
+and transactions remain Regtest-only. In the local console, use the original
+order ID. Unknown or ambiguous IDs are rejected. Check the network shown
+by `review` before deciding. Do not start another bot or a preauthorization
+desk for this identity. Stop the combined process before maintenance on
+either home. Use that home's network-specific settings for backups.
+
+## Testnet3 only (experimental)
 
 Use `./gradlew installDist` and run `build/install/nostr-escrow/bin/nostr-escrow --check-testnet3`
 for a read-only genesis and tip check. No Bitcoin Core installation, wallet
 RPC, SSH or Blockstream key is needed. This mode uses the existing local
 NIP-17 relay, not public Nostr discovery. It does not start a second relay.
 
-For a new Testnet3 deployment use a distinct operator identity file (mode
-0600, same `NOSTR_PARTICIPANT_NPUB` and `NOSTR_PARTICIPANT_NSEC` format as
-Regtest) and a catalog in the format below, with signed test listings and
-pinning the Testnet3 operator. Do not reuse the Regtest keys, home or catalog.
+For a new Testnet3 deployment use a test identity file (mode 0600,
+`NOSTR_PARTICIPANT_NPUB` and `NOSTR_PARTICIPANT_NSEC`) matching the approved
+operator and signed test listings. Use a dedicated Testnet3 home. For combined
+mode, stop after `--verify` and use the combined command above instead of
+starting this separate bot.
 In a dedicated shell, with `IDENTITY_FILE` and `CATALOG_FILE` set to absolute
 paths, run from this repository:
 
@@ -56,6 +171,45 @@ can observe address queries and can misreport inclusion. API errors are
 not confirmations. If broadcasting times out, inspect the original txid;
 do not create a replacement order. Running beside Core with loopback RPC
 is a planned alternative, not part of this mode.
+
+The optional `regtestSellers` catalog maps up to 20 additional seller
+public keys (hex) to 1-10 signed products each. These approvals only cover
+the exact seller-last Regtest listings with the pinned initiator, not
+direct orders, older protocols or Testnet3.
+
+## Generic Regtest admissions (opt-in)
+
+For a local rehearsal, add `genericRegtestSince` to the operator's offline
+catalog JSON as a positive Unix timestamp in **seconds**. Set it once at
+activation (`date +%s`), not on each restart. Use the same `--catalog-bot
+--local-relay` or `--regtest-bot --local-relay` command as before. The
+catalog remains the authority for pinned orders and Testnet3. No live
+marketplace query, seller inventory import or trader registration is needed.
+
+On disconnected Regtest only, additional authenticated seller-last v6
+requests created at or after activation may come from either listing
+direction or be listing-free agreements. The signed listing must be from
+one of the two traders. An author who funds must explicitly sign that
+direction. The existing LEP amount, network, role, time, fee and nonce
+checks still apply. A counterparty needs a reachable NIP-17 inbox and
+their own keys to participate; receiving a contract does not mean they
+accepted or delivered anything. No payment or rating is automatic.
+
+Limit the pilot to 32 unexpired generic requests across the mailbox and
+30 per initiator, including completed requests until their original
+deadline. Capacity and ambiguous-direction refusals are non-payable
+`escrow.update` / `declined` replies to the requester only (at most 32 per UTC request
+day). They reference the exact initiation and carry `capacity_reached` or
+`funding_direction_required`. Replays do not create a contract. A new
+purchase needs a fresh invitation. Invalid, stale, pre-activation or wrong-chain requests do not
+trigger these replies. The pilot does not authorize preapprovals, Testnet3
+orders, legacy requests or public ratings.
+
+Remove `genericRegtestSince` and restart with the catalog to close the
+pilot to new requests. Already admitted orders retain their admission
+in encrypted storage for fulfillment and refund under their original
+conditions. Use a build that understands the new `genericRegtest` order
+field for recovery; do not downgrade the mailbox after accepting an order.
 
 ## Regtest
 
@@ -212,8 +366,10 @@ signing round once committed. This cannot revoke a previously signed spend.
 
 ### Automatic marketplace ratings (opt-in Regtest)
 
-`--regtest-bot --local-relay` can sign kind 30382 aggregates with its
-existing encrypted mediator identity. No second key is needed. Only the
+`--regtest-bot --local-relay` and `--catalog-bot --local-relay` can sign
+kind 30382 aggregates with the existing encrypted Regtest mediator identity.
+The combined worker reads only the Regtest approval list and verified
+Regtest settlements. No second signing key is needed. Only the
 marketplace at `ws://127.0.0.1:7777` receives these scores, not the private
 relay. Testnet3, public relay mode and unencrypted mailboxes are excluded.
 
@@ -247,6 +403,16 @@ for the same issuer and marketplace.
 
 ### Standalone v6 marketplace ratings (opt-in Regtest)
 
+`KeyPathRegtestTest.multiSellerRatingPilot` runs a separate exercise using
+fresh Core, encrypted PostgreSQL and a temporary relay. By default it uses
+fresh traders. The optional `LOCALPLEB_RATINGS_FIXTURE` points only to
+LocalPleb's disposable `ratings-market` test directory (20 BIP-39 test
+clients, signed NIP-15 events and the test mediator's `demo-issuer.env`
+with its matching `demo-issuer.pub` hex key). Never point it at user accounts or set
+it on a running service. `LOCALPLEB_RATING_EXTRA` selects 0-10 additional
+payouts. The test exports a full signed seller snapshot after checking
+reversal and reinstatement; it does not contact a live marketplace.
+
 Use the same operator identity, home, private relay and disconnected Core as
 dispatch. `pilot.json` is a JSON array of 1–32 local v6 policy objects
 (`{"terms": ...}`). The terms identify the orders; the current attempt and
@@ -258,9 +424,8 @@ bin/nostr-escrow --ratings-regtest-v6 pilot.json 17879
 ```
 
 This previews the aggregate locally. To publish, set `LOCALPLEB_RATING_ORDERS`
-to the exact comma-separated order IDs and `LOCALPLEB_RATING_IDENTITY_FILE`
-to a separate owner-only issuer file. This older one-shot tool does not
-feed clients following the mediator's identity. Never reuse an issuer with
+to the exact comma-separated order IDs and leave `LOCALPLEB_RATING_IDENTITY_FILE`
+unset. The mediator signs under the operator lock. Never reuse an issuer with
 another pilot: each batch replaces that issuer's entire snapshot.
 
 ```sh
@@ -421,6 +586,8 @@ distribution ZIP and checksum are uploaded; CI does not deploy the service.
 
 ## Storage by command
 
+- `--catalog-bot --local-relay` requires both encrypted homes. It does not
+  initialize either mailbox or use plaintext files as a fallback.
 - `--regtest-bot --local-relay` opens the encrypted PostgreSQL mailbox for
   existing orders and approved catalog requests. It does not fall back to CSV or create a blank mailbox.
 - `--rehearse-catalog-v6` and the v6 dispatch commands still use separate
@@ -469,8 +636,8 @@ For the existing LocalPleb development node, use:
 
 ```sh
 export LOCALPLEB_OPERATOR_HOME="$HOME/.local/share/nostr-escrow"
-export LOCALPLEB_CORE_DATADIR="$HOME/localplebKMP/.gradle/regtest-bot"
-export BITCOIN_BIN="$HOME/localplebKMP/build/escrow-core/bin"
+export LOCALPLEB_CORE_DATADIR=/path/to/disconnected-core
+export BITCOIN_BIN=/path/to/bitcoin/bin
 python3 scripts/migrate_postgres.py --start
 python3 scripts/migrate_postgres.py --verify
 ```
@@ -490,6 +657,23 @@ The local relay mode requires encrypted PostgreSQL. Do not enable Screen
 logging: `review ORDER_ID refund|payout` displays private evidence. Use
 `history ORDER_ID` for references. An `award` is a real operator decision,
 not a preview. Never accept one from incoming relay text.
+
+Gobot welcomes both traders on the first live message in a new mediated
+listing chat. Its two encrypted copies and the incoming wrap are saved
+together. The operator does not greet old history on startup, private
+DMs, or an existing order. The welcome is not part of the traders' evidence.
+
+For listed trades the encrypted catalog bot can also show available
+three-person discussion in `review`. It checks the authenticated sender,
+ordered roles, network, exact listing and invitation for pre-contract
+messages. After initiation ordinary group messages use the exact order ID.
+The mailbox retains original encrypted wraps, up to 32 context messages per
+trader per discussion, with a separate limit of 1,500 discussions. Relay
+gaps, older clients and storage limits can leave context incomplete.
+The review token covers context IDs as well as formal evidence. Group chat
+is untrusted testimony, not a command, proof of delivery or consent. It
+does not replace the explicit `/evidence` required for an award. Never
+export private messages to an external reviewer without authorization.
 
 For a v5 spend broadcast by the traders, use `settlement ORDER_ID` in the
 local console. Startup and the funding worker check missing deposits against

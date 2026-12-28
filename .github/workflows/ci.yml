@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: Mrwh0/lep-protocol
-          ref: b107755bfbb042cf9e366090ca829b9274219de3 # 0.1.0-regtest.24
+          ref: 9ee894bf7e86a677ef0057a642a26b8c971a3083 # 0.1.0-regtest.29
           persist-credentials: false
           path: protocol
       - uses: actions/setup-java@v5

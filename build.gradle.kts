@@ -9,8 +9,8 @@ plugins {
 kotlin { jvmToolchain(21) }
 application { mainClass.set("com.localpleb.server.ApplicationKt") }
 
-val lepVersion = "0.1.0-regtest.24"
-val lepHash = "c71ae7fa72ddcacc9507e6889e555734662f64d047b14fce82f223e0c0bda013"
+val lepVersion = "0.1.0-regtest.29"
+val lepHash = "d35b7c28a789eb6179a1b1ede505cb08eedbc1bb3c00eeb788228654a1434b67"
 
 dependencies {
     implementation("org.localpleb:lep-protocol-jvm:$lepVersion")
@@ -46,12 +46,14 @@ tasks.processResources { from("scripts/merge_orders.sql") }
 tasks.test {
     val browserClient = providers.environmentVariable("LOCALPLEB_WASM_CLIENT").orElse("")
     val buyer = providers.environmentVariable("LOCALPLEB_ANDROID_BUYER").orElse("")
+    val ratings = providers.environmentVariable("LOCALPLEB_RATINGS_FIXTURE").orElse("")
+    inputs.property("ratingsFixture", ratings.map { it.isNotBlank() })
     inputs.property("androidBuyer", buyer)
     useJUnit {
         if (buyer.get().isBlank()) excludeCategories("com.localpleb.server.PhysicalBuyer")
     }
     inputs.property("wasmClient", browserClient)
-    outputs.upToDateWhen { browserClient.get().isEmpty() }
+    outputs.upToDateWhen { browserClient.get().isEmpty() && ratings.get().isBlank() }
     systemProperty("localpleb.testClasspath", classpath.asPath)
     for (name in listOf("LOCALPLEB_PG_TEST", "LOCALPLEB_CORE_TEST", "BITCOIN_BIN", "NAK_BIN")) {
         inputs.property(name, providers.environmentVariable(name).orElse(""))
