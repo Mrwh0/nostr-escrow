@@ -31,7 +31,7 @@ internal class CaseReview(
     private val contract = requireNotNull(order.agentEscrow)
     private val addresses = requireNotNull(order.agentAddresses)
     private val terms = buildJsonObject {
-        put("OrderId", order.rumor.id)
+        put("OrderId", order.orderId)
         put("Revision", revision)
         put("RequestedBy", requester)
         put("FundingTxId", coin.txid)

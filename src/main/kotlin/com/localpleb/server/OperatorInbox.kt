@@ -28,6 +28,7 @@ import com.localpleb.shared.escrow.expired
 import com.localpleb.shared.escrow.prepareMediator
 import com.localpleb.shared.escrow.initialOffer
 import com.localpleb.shared.escrow.initialValidation
+import com.localpleb.shared.escrow.orderReference
 import com.localpleb.shared.escrow.proposalMessage
 import com.localpleb.shared.escrow.readPacket
 import com.localpleb.shared.escrow.refundConsentOrderId
@@ -224,7 +225,7 @@ internal class OperatorInbox(
             val order = OrderRequest.parse(requireNotNull(handleKind1059EventFull(wrap, key)), operator)
             require(order.network == chain)
             require(localAgents || !order.usesAgentKeys)
-            check(order.rumor.id == id)
+            check(order.orderId == id)
             check(order.asyncV6 == (record.mediatorPubnonce != null))
             if (record.genericRegtest) check(encryptedStorage && chain == BitcoinNetwork.REGTEST && order.asyncV6)
             orders[id] = order
@@ -331,9 +332,6 @@ internal class OperatorInbox(
             }
             return
         }
-        if (rumor.id in state.orders || rumor.declinedPrefix() + rumor.id in state.processed) return
-        require(!recoveryOnly) { "Recovery mailbox does not accept new orders" }
-        require(encryptedStorage || orders.size < MAX_ORDERS)
         val order = try {
             OrderRequest.parse(rumor, operator)
         } catch (e: NoSuchElementException) {
@@ -342,6 +340,11 @@ internal class OperatorInbox(
             throw IllegalArgumentException("Incomplete order tags", e)
         }
         require(order.network == chain)
+        // Rewrapping cannot admit a second initiation, even with a different timestamp or nonce.
+        if (order.orderId in state.orders ||
+            state.processed.any { it.startsWith("declined:") && it.endsWith(":${order.orderId}") }) return
+        require(!recoveryOnly) { "Recovery mailbox does not accept new orders" }
+        require(encryptedStorage || orders.size < MAX_ORDERS)
         require(localAgents || !order.usesAgentKeys)
         if (localAgents && order.usesAgentKeys) order.requireCurrentTerms()
         if (order.precommitted) {
@@ -365,13 +368,13 @@ internal class OperatorInbox(
         } else null
         val initial = Record(wrap.id, 1, null, mediatorPubnonce = nonce, genericRegtest = generic)
         val copies = replyCopies(order, initial, null)
-        commit(state.copy(events = events, orders = state.orders + (rumor.id to initial)).enqueue(copies), order)
-        orders[rumor.id] = order
+        commit(state.copy(events = events, orders = state.orders + (order.orderId to initial)).enqueue(copies), order)
+        orders[order.orderId] = order
     }
 
     private fun hasGenericCapacity(order: OrderRequest): Boolean {
         val recent = orders.values.filter {
-            state.orders.getValue(it.rumor.id).genericRegtest && !it.expired()
+            state.orders.getValue(it.orderId).genericRegtest && !it.expired()
         }
         return recent.size < MAX_ORDERS && recent.count { it.initiator == order.initiator } < MAX_GENERIC_PER_INITIATOR
     }
@@ -381,7 +384,7 @@ internal class OperatorInbox(
         val prefix = order.rumor.declinedPrefix()
         if (state.processed.count { it.startsWith(prefix) } >= MAX_ORDERS) return
         val copy = wrapMessage(key, order.decline(reason), order.initiator)
-        commit(state.copy(events = events, processed = state.processed + (prefix + order.rumor.id))
+        commit(state.copy(events = events, processed = state.processed + (prefix + order.orderId))
             .enqueue(listOf(copy)))
     }
 
@@ -416,8 +419,8 @@ internal class OperatorInbox(
     }
 
     private fun acceptEvidence(rumor: NostrEnvelope, events: List<NostrEnvelope>) {
-        val id = rumor.tags.singleOrNull { it.firstOrNull() == "e" }?.getOrNull(1) ?: return
-        val order = orders[id] ?: return
+        val order = rumor.boundOrder(orders) ?: return
+        val id = order.orderId
         val current = state.orders.getValue(id)
         if (current.phase != EscrowPhase.DISPUTED || !order.precommitted || !order.isEvidence(rumor)) return
         if (current.evidence.any { opened(it).id == rumor.id }) return
@@ -494,7 +497,7 @@ internal class OperatorInbox(
     }
 
     private fun saveDecision(order: OrderRequest, coin: RegtestReceipt, decision: Resolution) {
-        val id = order.rumor.id
+        val id = order.orderId
         val current = state.orders.getValue(id)
         val next = current.copy(revision = current.revision + 1,
             action = EscrowPhase.RESOLVED, actor = operator)
@@ -504,8 +507,8 @@ internal class OperatorInbox(
     }
 
     private fun answerHelp(message: NostrEnvelope, events: List<NostrEnvelope>) {
-        val id = message.tags.singleOrNull { it.firstOrNull() == "e" }?.getOrNull(1) ?: return
-        val order = orders[id] ?: return
+        val order = message.boundOrder(orders) ?: return
+        val id = order.orderId
         if (message.id in state.processed || message.pubkey !in order.members.take(2)) return
         require(message.tags.filter { it.firstOrNull() == "p" }.map { it[1] }.sorted() == order.members.sorted())
         require(order.matchesSubject(message))
@@ -529,8 +532,8 @@ internal class OperatorInbox(
             if (wrap.tags.none { it.firstOrNull() == "p" && it.getOrNull(1) == operator }) continue
             val rumor = handleKind1059EventFull(wrap, key) ?: continue
             if (rumor.pubkey != operator) continue
-            val id = rumor.tags.singleOrNull { it.firstOrNull() == "e" }?.getOrNull(1) ?: continue
-            val order = orders[id]?.takeIf { it.precommitted } ?: continue
+            val order = rumor.boundOrder(orders)?.takeIf { it.precommitted } ?: continue
+            val id = order.orderId
             val receipt = runCatching { order.readReply(rumor).receipt }.getOrNull() ?: continue
             if (receipt.confirmations <= 0 || receipt.testBuyer) continue
             deposits.getOrPut(id) { mutableMapOf() }[receipt.txid to receipt.index] = receipt
@@ -609,7 +612,7 @@ internal class OperatorInbox(
     private fun rows(records: Map<String, Record>, added: OrderRequest?, events: List<NostrEnvelope>) =
         records.map { (id, record) ->
         val wrap = byId[record.request] ?: events.single { it.id == record.request }
-        val order = if (added != null && added.rumor.id == id) added else orders.getValue(id)
+        val order = if (added != null && added.orderId == id) added else orders.getValue(id)
         val outpoint = record.trader?.coin?.let { "${it.txid}:${it.index}" } ?: record.outpoint
         CsvOrder(order, wrap, record.revision, outpoint, record.phase)
     }
@@ -623,6 +626,7 @@ internal class OperatorInbox(
         val command = EscrowCommand.parse(rumor, operator)
         val id = command.orderId
         val order = orders[id] ?: return
+        require(command.initEventId == order.initEventId.takeIf { order.customerAssigned })
         require(rumor.pubkey in order.members.take(2))
         EscrowCommand.peer(rumor)?.let { require(it in order.members.take(2) && it != rumor.pubkey) }
         val token = "$id:${rumor.pubkey}:${command.requestId}"
@@ -715,7 +719,7 @@ internal class OperatorInbox(
     private fun verifyClaim(order: OrderRequest, payout: Payout, release: SignedRelease, rumor: NostrEnvelope) {
         val approval = opened(requireNotNull(payout.decisionWrap))
         val decision = requireNotNull(order.readReply(approval).resolution)
-        val record = state.orders.getValue(order.rumor.id)
+        val record = state.orders.getValue(order.orderId)
         val consent = record.consentWrap?.let(::opened)
         require(decision.consentId == consent?.id)
         if (consent != null) {
@@ -813,7 +817,7 @@ internal class OperatorInbox(
         val next = current.copy(revision = current.revision + 1, action = phase, trader = null,
             actor = live?.let { operator }, validation = null, payout = payout.copy(notice = null, heldCoin = live))
         val copies = replyCopies(order, next, live)
-        commit(state.copy(orders = state.orders + (order.rumor.id to next)).enqueue(copies))
+        commit(state.copy(orders = state.orders + (order.orderId to next)).enqueue(copies))
     }
 
     private fun updatePayout(
@@ -824,7 +828,7 @@ internal class OperatorInbox(
         val next = current.copy(revision = current.revision + 1, action = phase, actor = rumor.pubkey,
             validation = null, trader = null, payout = payout.copy(notice = notice, heldCoin = null))
         val copies = replyCopies(order, next, payout.coin)
-        commit(state.copy(orders = state.orders + (order.rumor.id to next)).enqueue(copies))
+        commit(state.copy(orders = state.orders + (order.orderId to next)).enqueue(copies))
     }
 
     private fun handleSigning(rumor: NostrEnvelope, events: List<NostrEnvelope>) {
@@ -893,7 +897,7 @@ internal class OperatorInbox(
         recipients: List<String> = order.members,
         resolution: Resolution? = null
     ): List<NostrEnvelope> {
-        val id = order.order.reference
+        val id = order.orderId
         val quote = order.contract().quote(id, order.order.sats)
         val phase = record.phase
         val signed = order.usesAgentKeys && phase == EscrowPhase.FUNDED
@@ -1029,7 +1033,7 @@ private fun OrderRequest.helpReply(requestId: String, phase: EscrowPhase, local:
     }
     val help = buildJsonObject {
         put("Type", "escrow.help")
-        put("OrderId", rumor.id)
+        put("OrderId", orderId)
         val commands = phase.roleCommands(structured).mapValues { (_, actions) ->
             if (usesAgentKeys) actions - EscrowAction.FULFILLED.slash else actions
         }
@@ -1039,7 +1043,7 @@ private fun OrderRequest.helpReply(requestId: String, phase: EscrowPhase, local:
     val content = if (compactWire) encodeFields(help) else helpJson.encodeToString(help)
     return EventFactory.createUnsignedEvent(members.last(), rumor.kind, content, {
         members.forEach { p(it) }
-        e(rumor.id)
+        orderReference(this@helpReply)
         raw("localpleb-regtest-chat", "v1")
         listing?.let { subject(it.id) }
         raw("reply-to", requestId)

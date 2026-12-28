@@ -237,7 +237,8 @@ class OperatorInboxTest {
 
     @Test
     fun listingAuthorCanInitiateAndRecoverTheSameContract() {
-        val order = OrderRequest.create(seller.pub(), operator.pub(), listing, true, buyer.pub())
+        val draft = OrderRequest.create(seller.pub(), operator.pub(), listing, true, buyer.pub())
+        val order = OrderRequest.parse(draft.rumor, operator.pub())
         fun load() = OperatorInbox(operator, path, network = true, localAgents = true)
         load().accept(wrapMessage(seller, order.rumor, operator.pub()))
         val restored = load()
@@ -261,7 +262,7 @@ class OperatorInboxTest {
         val bot = OperatorInbox(operator, path, network = true, localAgents = true, lookup = { _, _ -> pending })
         bot.refresh { _, _ -> pending }
         assertEquals(6, bot.outbox().size)
-        val release = EscrowCommand.create(EscrowAction.RELEASE, request.rumor.id, 2)
+        val release = EscrowCommand.create(EscrowAction.RELEASE, request, 2)
         bot.accept(wrapMessage(buyer, release.message(buyer.pub(), operator.pub()), operator.pub()))
         val denial = request.readReply(assertNotNull(handleKind1059EventFull(bot.outbox().last(), buyer)))
         assertEquals("action_unavailable", denial.state?.error)
@@ -319,7 +320,7 @@ class OperatorInboxTest {
         inbox.accept(wrapMessage(buyer, request.rumor, operator.pub()))
         inbox.refresh { _, _ -> coin }
         fun command(key: PrivateKey, type: EscrowAction, revision: Long) =
-            EscrowCommand.create(type, request.rumor.id, revision).message(key.pub(), operator.pub())
+            EscrowCommand.create(type, request, revision).message(key.pub(), operator.pub())
         inbox.accept(wrapMessage(seller, command(seller, EscrowAction.FULFILLED, 2), operator.pub()))
         val messages = listOf(buyer to EscrowAction.RELEASE, seller to EscrowAction.REFUND,
             buyer to EscrowAction.DISPUTE).map { (key, action) -> key to command(key, action, 3) }
@@ -339,7 +340,7 @@ class OperatorInboxTest {
         fun load() = OperatorInbox(operator, path, network = true, localAgents = true, lookup = { _, _ -> payment })
         var bot = load()
         bot.accept(wrapMessage(buyer, request.rumor, operator.pub()))
-        fun command(type: EscrowAction, revision: Long) = EscrowCommand.create(type, request.rumor.id, revision)
+        fun command(type: EscrowAction, revision: Long) = EscrowCommand.create(type, request, revision)
         fun send(key: PrivateKey, cmd: EscrowCommand) {
             bot.accept(wrapMessage(key, cmd.message(key.pub(), operator.pub()), operator.pub()))
         }
@@ -400,7 +401,7 @@ class OperatorInboxTest {
         bot.accept(wrapMessage(buyer, request.rumor, operator.pub()))
         bot.refresh { _, _ -> coin }
         fun send(key: PrivateKey, action: EscrowAction, revision: Long) {
-            val command = EscrowCommand.create(action, request.rumor.id, revision)
+            val command = EscrowCommand.create(action, request, revision)
             bot.accept(wrapMessage(key, command.message(key.pub(), operator.pub()), operator.pub()))
         }
         send(seller, EscrowAction.FULFILLED, 2)
@@ -502,8 +503,9 @@ class OperatorInboxTest {
 
     @Test
     fun releaseProposalUsesOnlyTheStoredConfirmedAgentOutput() {
-        val order = OrderRequest.create(buyer.pub(), operator.pub(), listing, agent = true)
-        val id = order.rumor.id
+        val draft = OrderRequest.create(buyer.pub(), operator.pub(), listing, agent = true)
+        val order = OrderRequest.parse(draft.rumor, operator.pub())
+        val id = order.orderId
         val coin = RegtestReceipt("c6".repeat(32), 1, 1, false, 716)
         fun load() = OperatorInbox(operator, path, network = true, localAgents = true, lookup = { _, _ -> coin })
         var bot = load()
@@ -592,7 +594,7 @@ class OperatorInboxTest {
         assertFails { OperatorInbox(operator, path).accept(wrap) }
         val local = OperatorInbox(operator, path, network = true, localAgents = true)
         local.accept(wrap)
-        val id = agent.rumor.id
+        val id = agent.orderId
         val quote = assertNotNull(agent.agentEscrow).quote(id, agent.order.sats)
         for (key in listOf(buyer, seller, operator)) {
             val copy = local.outbox().single { it.tags.single()[1] == key.pub() }
@@ -647,7 +649,7 @@ class OperatorInboxTest {
         assertEquals(received.first(), received.last())
         val quote = request.readReply(received.first()).quote
         assertEquals(2400L, quote.amountSat)
-        assertEquals(fixtureContract(request.rumor.id).address, quote.address)
+        assertEquals(fixtureContract(request.orderId).address, quote.address)
         assertFalse(Files.readString(path).contains(quote.address))
         assertFalse(Files.readString(path).contains(request.title))
     }
@@ -672,7 +674,7 @@ class OperatorInboxTest {
         val first = row()
         assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(csvPath)))
         assertEquals("AWAITING_FUNDING", first["status"])
-        assertEquals(request.rumor.id, first["order_id"])
+        assertEquals(request.orderId, first["order_id"])
         assertEquals(listing.id, first["product_event_id"])
         assertEquals("2400", first["amount_sat"])
         assertEquals("", first["funding_txid"])
@@ -781,7 +783,7 @@ class OperatorInboxTest {
                     subscriptions.receive()
                     val init = wrapMessage(buyer, request.rumor, operator.pub())
                     server.publish(init)
-                    inbox.events.first { inbox.findOrder(request.rumor.id) != null }
+                    inbox.events.first { inbox.findOrder(request.orderId) != null }
                     val pending = inbox.outbox()
                     assertEquals(3, pending.size)
                     val copy = pending.single { it.tags.single()[1] == seller.pub() }
@@ -792,7 +794,7 @@ class OperatorInboxTest {
                     announce(seller)
                     subscriptions.receive()
                     server.publish(init)
-                    val status = EscrowCommand.create(EscrowAction.STATUS, request.rumor.id, 1)
+                    val status = EscrowCommand.create(EscrowAction.STATUS, request, 1)
                     val query = wrapMessage(buyer, status.message(buyer.pub(), operator.pub()), operator.pub())
                     server.publish(query)
                     inbox.events.first { inbox.contains(query.id) }
@@ -834,7 +836,7 @@ class OperatorInboxTest {
                 assertEquals(addresses[recipient], relayUrls.single())
                 writes += System.nanoTime()
                 val rumor = assertNotNull(handleKind1059EventFull(event, recipient))
-                assertEquals(request.rumor.id, request.readReply(rumor).quote.reference)
+                assertEquals(request.orderId, request.readReply(rumor).quote.reference)
                 val status = if (recipient == seller && event.id !in delivered) PublicationStatus.FAILED
                     else PublicationStatus.SUCCESS
                 delivered += event.id

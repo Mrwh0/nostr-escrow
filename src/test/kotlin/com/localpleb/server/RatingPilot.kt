@@ -8,6 +8,7 @@ import com.localpleb.shared.escrow.EscrowAction
 import com.localpleb.shared.escrow.EscrowCommand
 import com.localpleb.shared.escrow.NonceJournal
 import com.localpleb.shared.escrow.OrderRequest
+import com.localpleb.shared.escrow.orderReference
 import com.localpleb.shared.escrow.SigningRequest
 import com.localpleb.shared.escrow.initiate
 import com.localpleb.shared.escrow.refundConsent
@@ -139,12 +140,12 @@ internal class RatingPilot(
             send(sellers[1], SigningRequest(refund, refund.readReply(ready), ready, refund.rumor, refund = true)
                 .refundConsent(sellers[1].pub()))
             for (request in disputed) {
-                val command = EscrowCommand.create(EscrowAction.DISPUTE, request.rumor.id,
+                val command = EscrowCommand.create(EscrowAction.DISPUTE, request,
                     request.readReply(latest(request)).revision)
                 send(buyer, command.chatMessage(buyer.pub(), operator.pub(), request.counterparty, "/dispute"))
                 send(buyer, EventFactory.createUnsignedEvent(buyer.pub(), request.rumor.kind, "/evidence Test order", {
                     request.members.forEach { p(it) }
-                    e(request.rumor.id)
+                    orderReference(request)
                     raw("localpleb-regtest-chat", "v1")
                     subject(checkNotNull(request.listing).id)
                 }))
@@ -154,7 +155,7 @@ internal class RatingPilot(
             block(143)
             bot.refresh(core)
             for (request in disputed) {
-                val id = request.rumor.id
+                val id = request.orderId
                 bot.award(id, true, bot.review(id, true).token, "Disposable Regtest dispute")
             }
             for (request in disputed + refund) {
