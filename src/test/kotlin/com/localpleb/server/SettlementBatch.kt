@@ -1,7 +1,5 @@
 package com.localpleb.server
 
-import com.localpleb.shared.crypto.SecureSigner
-import com.localpleb.shared.crypto.generateRandomKeyPair
 import com.localpleb.shared.crypto.secp.PrivateKey
 import com.localpleb.shared.crypto.signHashSchnorr
 import com.localpleb.shared.data.repository.NostrRelayRepositoryImpl
@@ -40,10 +38,13 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 
@@ -59,6 +60,7 @@ internal class SettlementBatch(
         """{"id":"batch","stall_id":"batch","name":"Tea","currency":"SAT","price":100000}"""
     ) { signHashSchnorr(it, seller) }
     private val catalog = RehearsalCatalog(buyer.pub(), seller.pub(), operator.pub(), listOf(listing))
+    private val approvals = socket.resolve("rating-orders.txt")
     private val open = {
         OperatorInbox(operator, socket.resolve("unused.json"), network = true, localAgents = true,
             settlement = core::settle, lookup = core::receipt, catalog = catalog,
@@ -86,13 +88,14 @@ internal class SettlementBatch(
 
     suspend fun run(relay: PrivateV6Relay) {
         val orders = List(4) {
-            journal.initiate(OrderRequest.create(buyer.pub(), operator.pub(), listing, true), asyncV6 = true)
+            val draft = OrderRequest.create(buyer.pub(), operator.pub(), listing, true)
+            journal.initiate(draft, asyncV6 = true)
         }
         var bot = open()
         bot.submit(buyer, orders.map { it.rumor })
         assertEquals(4, bot.csvOrders().size)
         assertEquals(12, bot.outbox().size)
-        assertEquals(4, orders.map { it.readReply(bot.latest(it)).mediatorNonce }.toSet().size)
+        assertEquals(4, orders.map { it.readReply(bot.latest(it)).mediatorPubnonce }.toSet().size)
         orders.forEach { rpc("sendtoaddress", it.contract().address, "0.001") }
         rpc("generatetoaddress", "1", miner)
         bot.refresh(core)
@@ -125,21 +128,29 @@ internal class SettlementBatch(
         bot.submit(buyer, refunds.mapIndexed { i, release -> release.message(orders[i + 2]) })
         bot.refresh(core)
         val transport = NostrRelayRepositoryImpl(NostrDataSource(HttpClient(CIO) { install(WebSockets) }))
-        val key = generateRandomKeyPair().first
-        val issuer = SecureSigner(key.pub()) { signHashSchnorr(it, key) }
+        val ids = orders.map { it.rumor.id }
+        assertNull(bot.approvedRatings(null, approvals))
+        assertFails { bot.approvedRatings(ids.first() + "," + ids.first(), null) }
+        assertFails { bot.approvedRatings((ids + "ab".repeat(32)).joinToString(","), null) }
+        Files.createFile(approvals, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
+        assertFails { bot.approvedRatings(null, approvals) }
+        Files.write(approvals, listOf(ids.first(), ids.last()))
+        assertEquals(setOf(ids.first()), bot.approvedRatings(null, approvals)?.keys)
+        assertEquals(setOf(ids[1]), bot.approvedRatings(ids[1], approvals)?.keys)
+        Files.write(approvals, ids)
         var now = Clock.System.now().epochSeconds - 10
         suspend fun verify(count: Int) {
-            val confirmed = checkNotNull(bot.settlements)
+            val confirmed = checkNotNull(bot.approvedRatings(null, approvals))
             assertEquals(orders.take(count).map { it.rumor.id }.toSet(), confirmed.keys)
             assertEquals(count - 2, confirmed.values.count { it.agreedRefund })
-            val publisher = ReputationPublisher(issuer, transport, relay.port)
+            val publisher = bot.ratingPublisher(transport, relay.port)
             assertTrue(publisher.sync(confirmed, ++now))
-            val filter = Filter(kinds = listOf(30382), authors = listOf(issuer.pubKeyHex))
+            val filter = Filter(kinds = listOf(30382), authors = listOf(operator.pub()))
             suspend fun page() = checkNotNull(transport.fetchPage(relay.url, filter))
             val events = page()
-            val scores = latestAssertions(events, issuer.pubKeyHex, now).mapValues { it.value.score }
+            val scores = latestAssertions(events, operator.pub(), now).mapValues { it.value.score }
             assertEquals(listOf(buyer.pub(), seller.pub()).associateWith { Reputation(count, 0) }, scores)
-            assertTrue(ReputationPublisher(issuer, transport, relay.port).sync(confirmed, now + 1))
+            assertTrue(bot.ratingPublisher(transport, relay.port).sync(confirmed, now + 1))
             assertEquals(events.map { it.id }.toSet(), page().map { it.id }.toSet())
         }
         try {
@@ -156,6 +167,13 @@ internal class SettlementBatch(
             rpc("reconsiderblock", block)
             bot.refresh(core)
             verify(4)
+            Files.write(approvals, ids.take(1))
+            val limited = checkNotNull(bot.approvedRatings(null, approvals))
+            assertEquals(setOf(ids.first()), limited.keys)
+            assertTrue(bot.ratingPublisher(transport, relay.port).sync(limited, ++now))
+            val events = checkNotNull(transport.fetchPage(relay.url, Filter(kinds = listOf(30382))))
+            assertEquals(mapOf(buyer.pub() to Reputation(1), seller.pub() to Reputation(1)),
+                latestAssertions(events, operator.pub(), now).mapValues { it.value.score })
             val restored = open()
             val parents = (payouts + refunds).map { Transaction.read(it.signedTx) }
             withdraw(parents, orders.map { checkNotNull(restored.findOrder(it.rumor.id)) })
@@ -163,7 +181,6 @@ internal class SettlementBatch(
             assertEquals(4, checkNotNull(restored.settlements).size)
         } finally {
             transport.close()
-            key.value.fill(0)
             journal.seeds.values.forEach { it.fill(0) }
         }
     }

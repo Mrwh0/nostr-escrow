@@ -1,5 +1,6 @@
 package com.localpleb.server
 
+import com.localpleb.shared.bitcoin.BitcoinNetwork
 import com.localpleb.shared.crypto.util.sha256
 import com.localpleb.shared.escrow.OrderRequest
 import com.localpleb.shared.escrow.PreauthorizedEscrow
@@ -12,24 +13,50 @@ import kotlin.time.Clock
 @Serializable
 internal data class RehearsalCatalog(
     val buyer: String, val seller: String, val operator: String, val listings: List<NostrEnvelope>,
-    val directLimitSat: Long = 0
+    val directLimitSat: Long = 0,
+    val regtestSellers: Map<String, List<NostrEnvelope>> = emptyMap()
 ) {
     init {
-        require(listings.size in 1..10 && listings.distinctBy { it.id }.size == listings.size)
         require(listOf(buyer, seller, operator).distinct().size == 3)
         require(directLimitSat >= 0)
-        listings.forEach {
-            require(it.pubkey == seller)
+        validate(seller, listings)
+        require(regtestSellers.size <= 20)
+        for ((author, products) in regtestSellers) {
+            require(author !in listOf(buyer, seller, operator))
+            validate(author, products)
+        }
+    }
+
+    private fun validate(author: String, products: List<NostrEnvelope>) {
+        require(products.size in 1..10 && products.distinctBy { it.id }.size == products.size)
+        products.forEach {
+            require(it.pubkey == author)
             OrderRequest.create(buyer, operator, it, agent = true)
         }
     }
 
     fun accepts(order: OrderRequest, now: Long = Clock.System.now().epochSeconds): Boolean {
-        if (!order.precommitted || order.members != listOf(buyer, seller, operator)) return false
+        if (!order.precommitted || order.members != listOf(buyer, order.counterparty, operator)) return false
         if (order.rumor.createdAt > now + 60 || order.expired(now) || order.order.exampleAmount) return false
-        if (order.listing == null) return order.order.sats in 1L..directLimitSat
+        val listing = order.listing ?: return order.counterparty == seller && order.order.sats in 1L..directLimitSat
+        val approved = when {
+            order.counterparty == seller -> listings
+            order.asyncV6 && order.network == BitcoinNetwork.REGTEST -> regtestSellers[order.counterparty] ?: return false
+            else -> return false
+        }
         // OrderRequest.parse verifies the listing signature and reconstructs the exact terms.
-        return listings.any { it.id == order.listing?.id }
+        return approved.any { it.id == listing.id }
+    }
+
+    fun acceptsChat(thread: TradeContext, createdAt: Long): Boolean {
+        if (thread.members.first() != buyer || createdAt > Clock.System.now().epochSeconds + 60) return false
+        val counterparty = thread.members[1]
+        val allowed = when {
+            counterparty == seller -> listings
+            thread.network == BitcoinNetwork.REGTEST -> regtestSellers[counterparty].orEmpty()
+            else -> emptyList()
+        }
+        return allowed.any { it.id == thread.listing }
     }
 
     fun approved(message: NostrEnvelope): PreauthorizedEscrow? {

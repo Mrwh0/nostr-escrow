@@ -58,34 +58,33 @@ internal fun v6Ratings(path: Path, privatePort: Int, publish: Boolean, marketPor
         Path.of(requireNotNull(System.getenv("LOCALPLEB_CORE_DATADIR"))),
         System.getenv("LOCALPLEB_CORE_RPC_PORT")?.toInt() ?: 18788)
     val operator = readIdentity(Path.of(requireNotNull(System.getenv("ESCROW_IDENTITY_FILE"))))
-    val confirmed = try {
+    try {
+        val issuer = operator.xOnlyPublicKey().value.toHexString()
+        require(orders.all { it.mediator == issuer })
         val desk = PreauthorizationDesk(operator, stateDirectory(operatorHome), core)
-        PrivateV6Dispatch(desk, privatePort).use { route -> runBlocking { route.settlements(orders) } }
+        val confirmed = PrivateV6Dispatch(desk, privatePort).use { route -> runBlocking { route.settlements(orders) } }
+        if (!publish) {
+            for ((subject, score) in aggregate(confirmed).toSortedMap()) {
+                println("$subject positive=${score.positive} negative=${score.negative} trades=${score.trades} rank=${score.rank}")
+            }
+            println("Confirmed: ${confirmed.size}/${orders.size}. Preview only.")
+            return
+        }
+        require(System.getenv("LOCALPLEB_RATING_ORDERS")?.split(',')?.toSet() == ids)
+        require(System.getenv("LOCALPLEB_RATING_IDENTITY_FILE") == null) {
+            "Unset LOCALPLEB_RATING_IDENTITY_FILE to publish as the mediator"
+        }
+        withOperatorLock(stateDirectory(operatorHome)) {
+            val signer = SecureSigner(issuer) { signHashSchnorr(it, operator) }
+            val relay = NostrRelayRepositoryImpl(NostrDataSource(defaultNostrHttpClient()))
+            try {
+                val publisher = ReputationPublisher(signer, relay, marketPort)
+                runBlocking { check(publisher.sync(confirmed, Clock.System.now().epochSeconds)) { "Incomplete rating batch; retry" } }
+            } finally {
+                relay.close()
+            }
+        }
     } finally {
         operator.value.fill(0)
-    }
-    val totals = aggregate(confirmed)
-    if (!publish) {
-        for ((subject, score) in totals.toSortedMap()) {
-            println("$subject positive=${score.positive} negative=${score.negative} trades=${score.trades} rank=${score.rank}")
-        }
-        println("Confirmed: ${confirmed.size}/${orders.size}. Preview only.")
-        return
-    }
-    require(System.getenv("LOCALPLEB_RATING_ORDERS")?.split(',')?.toSet() == ids)
-    val key = readIdentity(Path.of(requireNotNull(System.getenv("LOCALPLEB_RATING_IDENTITY_FILE"))))
-    try {
-        val issuer = key.xOnlyPublicKey().value.toHexString()
-        require(orders.none { issuer in it.members })
-        val signer = SecureSigner(issuer) { signHashSchnorr(it, key) }
-        val relay = NostrRelayRepositoryImpl(NostrDataSource(defaultNostrHttpClient()))
-        try {
-            val publisher = ReputationPublisher(signer, relay, marketPort)
-            runBlocking { check(publisher.sync(confirmed, Clock.System.now().epochSeconds)) { "Incomplete rating batch; retry" } }
-        } finally {
-            relay.close()
-        }
-    } finally {
-        key.value.fill(0)
     }
 }

@@ -66,15 +66,18 @@ internal fun checkRecoveredOperator(socket: Path) {
     }
 }
 
-internal fun loadOperator(directory: Path, mode: String, core: SettlementMonitor): OperatorInbox {
+internal fun loadOperator(
+    directory: Path, mode: String, core: SettlementMonitor, home: Path = operatorHome,
+    sharedCatalog: RehearsalCatalog? = null
+): OperatorInbox {
     val secure = directory.resolve("secure-pg")
     val encrypted = if (mode == "local-relay") {
-        EncryptedOrders(secure.toAbsolutePath(), operatorHome.resolve(".env"), core.chain)
+        EncryptedOrders(secure.toAbsolutePath(), home.resolve(".env"), core.chain)
     } else null
     val key = if (encrypted != null) parseIdentity(encrypted.identity())
         else readIdentity(Path.of(requireNotNull(System.getenv("ESCROW_IDENTITY_FILE")) { "Set ESCROW_IDENTITY_FILE" }))
     val mailbox = if (mode == "isolated") "mailbox.json" else "$mode-mailbox.json"
-    val catalog = if (encrypted != null) System.getenv("LOCALPLEB_${core.chain.id.uppercase()}_CATALOG")?.let {
+    val catalog = if (encrypted != null) sharedCatalog ?: System.getenv("LOCALPLEB_${core.chain.id.uppercase()}_CATALOG")?.let {
         Json.decodeFromString<RehearsalCatalog>(Files.readString(Path.of(it)))
     } else null
     return OperatorInbox(key, directory.resolve(mailbox), mode != "isolated",

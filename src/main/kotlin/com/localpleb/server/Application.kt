@@ -58,6 +58,9 @@ fun main(args: Array<String>) {
         dispatchRegtestV6(Path.of(args[1]), args[2].toInt(), catalog = true)
     } else if (args.size == 3 && args[0] == "--sync-regtest-v6") {
         dispatchRegtestV6(Path.of(args[1]), args[2].toInt(), discover = true)
+    } else if (args.contentEquals(arrayOf("--catalog-bot", "--local-relay"))) {
+        useLocalTestRelay()
+        startCatalogBot()
     } else if (args.contentEquals(arrayOf("--testnet3-bot", "--local-relay"))) {
         useLocalTestRelay()
         startTestnet3Bot()
@@ -82,11 +85,13 @@ private data class PreviewRequest(
     val delayBlocks: Int
 )
 
-internal fun Application.escrowRoutes(mode: String = "preview-only") {
+internal fun Application.escrowRoutes(mode: String = "preview-only", testnet3: Boolean = false) {
     val logger = log
     routing {
         get("/health") {
-            call.respondText("""{"network":"regtest","mode":"$mode"}""", ContentType.Application.Json)
+            val status = if (testnet3) """{"networks":["regtest","testnet3"],"mode":"$mode"}"""
+                else """{"network":"regtest","mode":"$mode"}"""
+            call.respondText(status, ContentType.Application.Json)
         }
         post("/v1/regtest/preview") {
             if (!call.request.contentType().match(ContentType.Application.Json)) {

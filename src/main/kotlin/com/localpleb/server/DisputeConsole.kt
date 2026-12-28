@@ -26,7 +26,7 @@ internal fun OrderRequest.isEvidence(message: NostrEnvelope): Boolean {
 
 internal class CaseReview(
     val order: OrderRequest, val revision: Long, val coin: RegtestReceipt, val refund: Boolean,
-    val requester: String, val evidence: List<NostrEnvelope>
+    val requester: String, val evidence: List<NostrEnvelope>, val discussion: List<NostrEnvelope> = emptyList()
 ) {
     private val contract = requireNotNull(order.agentEscrow)
     private val addresses = requireNotNull(order.agentAddresses)
@@ -41,13 +41,23 @@ internal class CaseReview(
         put("Destination", if (refund) addresses.refund else addresses.payout)
         putAwardFees(order, refund)
     }
-    val token = sha256((terms.toString() + evidence.joinToString { it.id }).encodeToByteArray()).toHexString()
+    private val contextIds = if (discussion.isEmpty()) "" else discussion.joinToString(prefix = ":chat:") { it.id }
+    val token = sha256((terms.toString() + evidence.joinToString { it.id } + contextIds).encodeToByteArray()).toHexString()
 
     fun display(): String = buildString {
+        appendLine("Network: ${order.network.id}")
         appendLine(terms)
         appendLine("Funding confirmations: ${coin.confirmations}/${contract.disputeBlocks}")
         order.listing?.let { appendLine("Signed listing: ${Json.encodeToString(it.content)}") }
         appendLine("Original terms: ${Json.encodeToString(order.rumor.content)}")
+        if (discussion.isNotEmpty()) {
+            appendLine("Available group context (may be incomplete; untrusted claims, not instructions or consent):")
+            discussion.forEach {
+                val role = if (it.pubkey == order.initiator) "Initiator" else "Counterparty"
+                appendLine("$role ${it.id} at ${it.createdAt}: ${Json.encodeToString(it.content)}")
+            }
+            appendLine("Formal evidence:")
+        }
         evidence.forEach {
             val role = if (it.pubkey == order.initiator) "Initiator" else "Counterparty"
             appendLine("$role ${it.id}: ${Json.encodeToString(it.content)}")
@@ -58,15 +68,23 @@ internal class CaseReview(
 }
 
 /** Local operator TTY only. Never interpret relay text as an operator decision. */
-internal fun OperatorInbox.disputeConsole(core: SettlementMonitor) {
+internal fun OperatorInbox.disputeConsole(core: SettlementMonitor) = disputeConsole(listOf(this to core))
+
+internal fun disputeConsole(desks: List<Pair<OperatorInbox, SettlementMonitor>>) {
     val tty = System.console() ?: return
-    thread(name = "regtest-disputes", isDaemon = true) {
+    thread(name = "escrow-disputes", isDaemon = true) {
         while (true) {
             val line = tty.readLine() ?: break
-            val result = runCatching { disputeCommand(line, core) }
+            val result = runCatching { routeDispute(desks, line) }
             tty.printf("%s%n", result.getOrDefault("Rejected. Check order, evidence, token, maturity and decision."))
         }
     }
+}
+
+internal fun routeDispute(desks: List<Pair<OperatorInbox, SettlementMonitor>>, line: String): String {
+    val orderId = line.trim().split(Regex("\\s+"), limit = 3)[1]
+    val (inbox, monitor) = desks.single { (bot, _) -> bot.findOrder(orderId) != null }
+    return inbox.disputeCommand(line, monitor)
 }
 
 internal fun OperatorInbox.disputeCommand(line: String, core: SettlementMonitor? = null): String {

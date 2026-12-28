@@ -38,10 +38,10 @@ class TestnetMonitorTest {
     fun sellerLastViaEncryptedMailboxAndSimulatedExplorer() = runBlocking {
         assumeTrue(System.getenv("LOCALPLEB_PG_TEST") == "1")
         val socket = Files.createTempDirectory("lep-t3-")
-        fun fixture(vararg args: String) {
+        fun fixture(vararg args: String, network: BitcoinNetwork = chain) {
             val process = ProcessBuilder("python3", "-B", "scripts/test_encrypted_orders.py", *args)
-            process.environment()["LOCALPLEB_ESCROW_CHAIN"] = "testnet3"
-            process.environment()["LOCALPLEB_OPERATOR_HOME"] = socket.toString()
+            process.environment()["LOCALPLEB_ESCROW_CHAIN"] = network.id
+            process.environment()["LOCALPLEB_OPERATOR_HOME"] = args[1]
             check(process.inheritIO().start().waitFor() == 0)
         }
         val (buyer, seller, operator) = List(3) { generateRandomKeyPair().first }
@@ -86,8 +86,28 @@ class TestnetMonitorTest {
             fun send(key: PrivateKey, message: NostrEnvelope) = bot.accept(wrapMessage(key, message, operator.pub()))
             fun latest(key: PrivateKey) = assertNotNull(handleKind1059EventFull(
                 bot.outbox().last { it.tags.single()[1] == key.pub() }, key))
-            assertFails { send(buyer, journal.initiate(draft, true).rumor) }
-            send(buyer, order.rumor)
+            val regOrder = journal.initiate(draft, true)
+            assertFails { send(buyer, regOrder.rumor) }
+            val regSocket = Files.createTempDirectory("lep-reg-")
+            fixture("init", regSocket.toString(), operator.pub(), network = BitcoinNetwork.REGTEST)
+            try {
+                val core = RegtestMonitor(regSocket.resolve("unused-cli"), regSocket)
+                val local = OperatorInbox(operator, regSocket.resolve("unused"), true, true,
+                    core::settle, core::receipt, EncryptedOrders(regSocket, regSocket.resolve(".env")), catalog = catalog)
+                val desks = listOf(local to core, bot to monitor)
+                val history = listOf(order, regOrder).map { wrapMessage(buyer, it.rumor, operator.pub()) }
+                for ((inbox, _) in desks) inbox.replayHistory(history + history)
+                assertEquals(regOrder.rumor.id, local.csvOrders().single().request.rumor.id)
+                assertEquals(order.rumor.id, bot.csvOrders().single().request.rumor.id)
+                for (request in listOf(order, regOrder)) {
+                    assertEquals("No verified trader settlement", routeDispute(desks, "settlement ${request.rumor.id}"))
+                }
+                assertFails { routeDispute(desks, "settlement unknown") }
+                assertFails { routeDispute(desks + desks, "settlement ${order.rumor.id}") }
+            } finally {
+                fixture("stop", regSocket.toString(), network = BitcoinNetwork.REGTEST)
+                regSocket.toFile().deleteRecursively()
+            }
             val contract = order.readReply(latest(buyer))
             assertEquals(chain.genesis, contract.genesis)
             paths["/blocks/tip/hash"] = "aa".repeat(32)
@@ -96,7 +116,7 @@ class TestnetMonitorTest {
             bot.refresh(monitor)
             val ready = latest(seller)
             val update = order.readReply(ready)
-            assertEquals(contract.mediatorNonce, update.mediatorNonce)
+            assertEquals(contract.mediatorPubnonce, update.mediatorPubnonce)
             val contribution = order.signFulfillment(update, ready, order.rumor, seller).message(order)
             send(seller, contribution)
             bot = restart()

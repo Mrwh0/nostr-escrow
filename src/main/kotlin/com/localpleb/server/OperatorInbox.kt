@@ -1,8 +1,10 @@
 package com.localpleb.server
 
 import com.localpleb.shared.bitcoin.BitcoinNetwork
-
+import com.localpleb.shared.crypto.SecureSigner
 import com.localpleb.shared.crypto.secp.PrivateKey
+import com.localpleb.shared.crypto.signHashSchnorr
+import com.localpleb.shared.domain.repository.NostrRelayRepository
 import com.localpleb.shared.escrow.EscrowAction
 import com.localpleb.shared.escrow.EscrowCommand
 import com.localpleb.shared.escrow.EscrowPhase
@@ -19,6 +21,7 @@ import com.localpleb.shared.escrow.SigningPacket
 import com.localpleb.shared.escrow.SigningValidation
 import com.localpleb.shared.escrow.approveRefund
 import com.localpleb.shared.escrow.authorizeFulfillment
+import com.localpleb.shared.escrow.encodeFields
 import com.localpleb.shared.escrow.prepareMediator
 import com.localpleb.shared.escrow.initialOffer
 import com.localpleb.shared.escrow.initialValidation
@@ -36,6 +39,7 @@ import com.localpleb.shared.nostr.verify
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
@@ -78,8 +82,8 @@ private data class Record(
     val trader: TraderSettlement? = null,
     val evidence: List<String> = emptyList(),
     val decisions: List<String> = emptyList(),
-    val mediatorNonce: String? = null,
-    val mediatorPartial: String? = null,
+    @SerialName("mediatorNonce") val mediatorPubnonce: String? = null,
+    @SerialName("mediatorPartial") val mediatorPartialSig: String? = null,
     val consentWrap: String? = null,
     val consentHeight: Int? = null
 ) {
@@ -99,7 +103,7 @@ private data class Record(
         // A reconfirmation at a new height invalidates the seller's pending consent.
         val moved = phase == EscrowPhase.REFUND_REQUESTED && consentWrap != null && receipt?.height != consentHeight
         return if (outpoint == output && pending == unconfirmed && !moved) this
-        else Record(request, revision + 1, output, unconfirmed = pending, mediatorNonce = mediatorNonce,
+        else Record(request, revision + 1, output, unconfirmed = pending, mediatorPubnonce = mediatorPubnonce,
             firstConfirmedRevision = firstConfirmedRevision ?: (revision + 1).takeIf { output != null && !pending })
     }
 
@@ -176,12 +180,20 @@ internal class OperatorInbox(
     private val byId = state.events.associateByTo(mutableMapOf()) { it.id }
     val events = deliveries.asStateFlow()
     private val orders = mutableMapOf<String, OrderRequest>()
+    private val onlineSince = kotlin.time.Clock.System.now().epochSeconds
+    private val context = mutableMapOf<TradeContext, MutableMap<String, ContextCopy>>()
+    private data class ContextCopy(val author: String, val wrap: String)
     private var indexedEvents = 0
     private val deposits = mutableMapOf<String, MutableMap<Pair<String, Int>, RegtestReceipt>>()
     private var traderResults = emptyMap<String, TraderSettlement>()
     @Volatile
     var settlements: Map<String, RatedSettlement>? = null
         private set
+
+    fun ratingPublisher(relay: NostrRelayRepository, port: Int = 7777): ReputationPublisher {
+        require(localAgents && chain == BitcoinNetwork.REGTEST)
+        return ReputationPublisher(SecureSigner(operator) { signHashSchnorr(it, key) }, relay, port)
+    }
 
     init {
         if (catalog != null) require(network && localAgents && catalog.operator == operator && !recoveryOnly)
@@ -196,10 +208,18 @@ internal class OperatorInbox(
             require(order.network == chain)
             require(localAgents || !order.usesAgentKeys)
             check(order.rumor.id == id)
-            check(order.asyncV6 == (record.mediatorNonce != null))
+            check(order.asyncV6 == (record.mediatorPubnonce != null))
             orders[id] = order
         }
         encrypted?.verify(csvOrders())
+        if (encrypted != null && catalog != null) {
+            for (wrap in state.events) {
+                if (wrap.tags.none { it.firstOrNull() == "p" && it.getOrNull(1) == operator }) continue
+                val message = handleKind1059EventFull(wrap, key) ?: continue
+                val thread = message.contextKey(chain, orders, catalog) ?: continue
+                context.getOrPut(thread) { mutableMapOf() }.putIfAbsent(message.id, ContextCopy(message.pubkey, wrap.id))
+            }
+        }
     }
 
     @Synchronized
@@ -259,6 +279,10 @@ internal class OperatorInbox(
             return
         }
         val rumor = requireNotNull(handleKind1059EventFull(wrap, key))
+        if (rumor.tags.any { it.firstOrNull() == TRADE_CHAT }) {
+            keepContext(rumor, events)
+            return
+        }
         if (localAgents && settlement != null) {
             refundConsentOrderId(rumor)?.let {
                 acceptConsent(it, rumor, events)
@@ -283,7 +307,10 @@ internal class OperatorInbox(
         }
         if (!OrderRequest.isRequest(rumor)) {
             if (!network) commit(state.copy(events = events))
-            else if (localAgents) acceptEvidence(rumor, events)
+            else if (localAgents) {
+                if (rumor.content.startsWith("/evidence ")) acceptEvidence(rumor, events)
+                else keepContext(rumor, events)
+            }
             return
         }
         if (rumor.id in state.orders) return
@@ -301,7 +328,7 @@ internal class OperatorInbox(
             require(catalog != null && encryptedStorage && settlement != null && lookup != null)
             runBlocking { journal.prepareMediator(order) }
         } else null
-        val initial = Record(wrap.id, 1, null, mediatorNonce = nonce)
+        val initial = Record(wrap.id, 1, null, mediatorPubnonce = nonce)
         val copies = replyCopies(order, initial, null)
         commit(state.copy(events = events, orders = state.orders + (rumor.id to initial)).enqueue(copies), order)
         orders[rumor.id] = order
@@ -315,6 +342,22 @@ internal class OperatorInbox(
     private fun opened(id: String) = requireNotNull(
         handleKind1059EventFull(byId.getValue(id), key)
     )
+
+    private fun keepContext(message: NostrEnvelope, events: List<NostrEnvelope>) {
+        if (!encryptedStorage || catalog == null || recoveryOnly) return
+        val thread = message.contextKey(chain, orders, catalog) ?: return
+        val messages = context[thread].orEmpty()
+        if (message.id in messages || messages.values.count { it.author == message.pubkey } >= MAX_EVIDENCE) return
+        if (messages.isEmpty() && context.size >= MAX_EVENTS) return
+        // The first incoming wrap is the durable deduplication record for both outgoing copies.
+        val welcome = if (messages.isEmpty() && message.createdAt >= onlineSince &&
+            message.tags[4][0] == TRADE_CHAT && orders.values.none { it.contextKey() == thread }) {
+            val reply = thread.welcome(message)
+            thread.members.take(2).map { wrapMessage(key, reply, it) }
+        } else emptyList()
+        commit(state.copy(events = events).enqueue(welcome))
+        context.getOrPut(thread) { mutableMapOf() }[message.id] = ContextCopy(message.pubkey, events.last().id)
+    }
 
     private fun acceptEvidence(rumor: NostrEnvelope, events: List<NostrEnvelope>) {
         val id = rumor.tags.singleOrNull { it.firstOrNull() == "e" }?.getOrNull(1) ?: return
@@ -332,7 +375,7 @@ internal class OperatorInbox(
         val current = state.orders.getValue(id)
         if (current.phase != EscrowPhase.FUNDED || current.payout != null || current.trader != null) return
         require(order.supportsAgreedRefund && catalog?.accepts(order) == true)
-        require(current.firstConfirmedRevision == current.revision && current.mediatorPartial == null)
+        require(current.firstConfirmedRevision == current.revision && current.mediatorPartialSig == null)
         val coin = requireNotNull(requireNotNull(lookup)(order.contract(), order.order.sats))
         require(current.observed(coin) == current)
         order.verifyRefundConsent(coin, current.revision, rumor)
@@ -378,8 +421,10 @@ internal class OperatorInbox(
         require(stored.phase == EscrowPhase.DISPUTED && order.precommitted && stored.decisions.isEmpty())
         val coin = requireNotNull(requireNotNull(lookup)(order.contract(), order.order.sats))
         require(stored.observed(coin) == stored && coin.confirmations > 0)
+        val discussion = context[order.contextKey()].orEmpty().values.map { opened(it.wrap) }
+            .sortedWith(compareBy({ it.createdAt }, { it.id }))
         return CaseReview(order, stored.revision, coin, refund, requireNotNull(stored.actor),
-            stored.evidence.map { opened(it) })
+            stored.evidence.map { opened(it) }, discussion)
     }
 
     @Synchronized
@@ -754,18 +799,18 @@ internal class OperatorInbox(
             val copies = replyCopies(order, next, receipt)
             commit(base.copy(orders = state.orders + (id to next)).enqueue(copies))
         } else {
-            val buyer = acceptedOffer(order, stored, proposal)
-            packet.verifySeller(order, receipt, buyer)
+            val offer = acceptedOffer(order, stored, proposal)
+            packet.verifyFulfillment(order, receipt, offer)
             val partial = if (order.asyncV6) {
-                require(catalog?.accepts(order) == true && stored.mediatorPartial == null)
+                require(catalog?.accepts(order) == true && stored.mediatorPartialSig == null)
                 runBlocking {
                     journal.authorizeFulfillment(order, receipt, stored.revision, rumor,
-                        requireNotNull(stored.mediatorNonce), key)
+                        requireNotNull(stored.mediatorPubnonce), key)
                 }
             } else null
             val outcome = if (packet.refund) EscrowPhase.REFUND_READY else EscrowPhase.FULFILLED
             val next = stored.copy(revision = stored.revision + 1, action = outcome,
-                actor = rumor.pubkey, validation = validation, mediatorPartial = partial)
+                actor = rumor.pubkey, validation = validation, mediatorPartialSig = partial)
             val copies = replyCopies(order, next, receipt, packet.sessionId)
             commit(base.copy(orders = state.orders + (id to next)).enqueue(copies))
         }
@@ -817,8 +862,8 @@ internal class OperatorInbox(
         val validation = record.validation ?: settlement?.let { order.initialValidation(it) }
         val message = order.reply(OrderUpdate(record.revision, quote, receipt, details,
             validation = validation, settlement = settlement, payout = record.trader?.notice ?: record.payout?.notice,
-            resolution = resolution, mediatorNonce = record.mediatorNonce,
-            mediatorPartial = record.mediatorPartial.takeIf {
+            resolution = resolution, mediatorPubnonce = record.mediatorPubnonce,
+            mediatorPartialSig = record.mediatorPartialSig.takeIf {
                 phase == EscrowPhase.FULFILLED || phase == EscrowPhase.REFUND_READY
             }))
         if (record.trader != null) order.readReply(message)
@@ -935,7 +980,7 @@ private fun OrderRequest.helpReply(requestId: String, phase: EscrowPhase, local:
         put("Commands", Json.encodeToJsonElement(if (local) commands else emptyMap()))
         put("Instructions", Json.encodeToJsonElement(instructions.lines()))
     }
-    val content = helpJson.encodeToString(help)
+    val content = if (compactWire) encodeFields(help) else helpJson.encodeToString(help)
     return EventFactory.createUnsignedEvent(members.last(), rumor.kind, content, {
         members.forEach { p(it) }
         e(rumor.id)

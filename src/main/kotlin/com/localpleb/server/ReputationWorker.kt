@@ -1,7 +1,6 @@
 package com.localpleb.server
 
 import com.localpleb.shared.crypto.SecureSigner
-import com.localpleb.shared.crypto.signHashSchnorr
 import com.localpleb.shared.data.repository.NostrRelayRepositoryImpl
 import com.localpleb.shared.domain.repository.NostrRelayRepository
 import com.localpleb.shared.nostr.NostrDataSource
@@ -19,7 +18,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
 import kotlin.time.Clock
 
 internal data class RatedSettlement(
@@ -88,38 +90,62 @@ internal class ReputationPublisher(
     }
 }
 
-internal fun Application.reputationWorker(inbox: OperatorInbox) {
-    val path = System.getenv("LOCALPLEB_RATING_IDENTITY_FILE") ?: return
+private val orderId = Regex("[0-9a-f]{64}")
+
+/** An incomplete policy must never turn into a withdrawal of the previous snapshot. */
+internal fun OperatorInbox.approvedRatings(
+    configured: String?, file: Path?
+): Map<String, RatedSettlement>? {
+    val ids = when {
+        configured != null -> configured.split(',')
+        file == null || Files.notExists(file, LinkOption.NOFOLLOW_LINKS) -> return null
+        else -> {
+            require(Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS))
+            require(Files.getPosixFilePermissions(file) == PosixFilePermissions.fromString("rw-------"))
+            require(Files.size(file) <= 32 * 66)
+            Files.readAllLines(file)
+        }
+    }
+    val approved = ids.toSet()
+    require(ids.size in 1..32 && approved.size == ids.size)
+    require(approved.all { orderId.matches(it) && findOrder(it) != null })
+    return settlements?.filterKeys(approved::contains)
+}
+
+internal fun Application.reputationWorker(inbox: OperatorInbox, file: Path? = null) {
+    val orders = System.getenv("LOCALPLEB_RATING_ORDERS")
+    if (orders == null && file == null) return
     val logger = log
-    val pilot = System.getenv("LOCALPLEB_RATING_ORDERS").orEmpty().split(',').toSet()
-    val signer = try {
-        require(pilot.all { it.matches(Regex("[0-9a-f]{64}")) })
-        val key = readIdentity(Path.of(path))
-        val issuer = key.xOnlyPublicKey().value.toHexString()
-        require(issuer != inbox.operator)
-        SecureSigner(issuer) { signHashSchnorr(it, key) }
-    } catch (_: Exception) {
-        logger.warn("Reputation disabled: check the dedicated issuer file and pilot order IDs")
+    // A deployment configured for a separate issuer must explicitly opt into signing as the mediator.
+    if (System.getenv("LOCALPLEB_RATING_IDENTITY_FILE") != null) {
+        logger.warn("Reputation disabled: unset LOCALPLEB_RATING_IDENTITY_FILE to publish as the mediator")
         return
     }
     launch(Dispatchers.IO) {
-        val relay = NostrRelayRepositoryImpl(NostrDataSource(defaultNostrHttpClient()))
+        val relay = lazy { NostrRelayRepositoryImpl(NostrDataSource(defaultNostrHttpClient())) }
+        val publisher by lazy { inbox.ratingPublisher(relay.value) }
+        var active: Boolean? = null
         try {
-            val publisher = ReputationPublisher(signer, relay)
             while (isActive) {
-                delay(BATCH_MS)
                 try {
-                    inbox.settlements?.let {
-                        publisher.sync(it.filterKeys(pilot::contains), Clock.System.now().epochSeconds)
+                    val approved = inbox.approvedRatings(orders, file)
+                    if (approved != null) {
+                        check(publisher.sync(approved, Clock.System.now().epochSeconds))
+                        if (active != true) logger.info("Regtest ratings synced")
+                    } else if (active != false) {
+                        logger.info("Regtest ratings paused: waiting for approvals and chain verification")
                     }
+                    active = approved != null
                 } catch (cancel: CancellationException) {
                     throw cancel
                 } catch (_: Exception) {
-                    logger.warn("Local reputation sync unavailable; retrying next batch")
+                    active = null
+                    logger.warn("Regtest ratings paused: check approved order IDs and local relay; retrying next batch")
                 }
+                delay(BATCH_MS)
             }
         } finally {
-            relay.close()
+            if (relay.isInitialized()) relay.value.close()
         }
     }
 }

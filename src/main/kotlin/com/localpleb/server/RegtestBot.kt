@@ -54,6 +54,40 @@ internal fun stateDirectory(home: Path): Path {
     return if (Files.exists(legacy)) legacy else current
 }
 
+internal fun startCatalogBot() {
+    require(!System.getenv("LOCALPLEB_OPERATOR_HOME").isNullOrBlank())
+    val testHome = Path.of(requireNotNull(System.getenv("LOCALPLEB_TESTNET3_HOME"))).toRealPath()
+    require(!Files.isSameFile(operatorHome, testHome) && !Files.exists(stateDirectory(testHome)))
+    val catalogFile = Path.of(requireNotNull(System.getenv("LOCALPLEB_CATALOG")))
+    val catalog = Json.decodeFromString<RehearsalCatalog>(Files.readString(catalogFile))
+    val regtest = stateDirectory(operatorHome)
+    val testnet = testHome.resolve("testnet3-bot")
+    withOperatorLock(regtest) {
+        withOperatorLock(testnet) {
+            val core = localCore(regtest)
+            core.checkNetwork()
+            val explorer = TestnetMonitor()
+            // Both encrypted mailboxes must match the same pinned catalog before either can act.
+            val local = loadOperator(regtest, "local-relay", core, operatorHome, catalog)
+            val publicTest = loadOperator(testnet, "local-relay", explorer, testHome, catalog)
+            val desks = listOf(local to core, publicTest to explorer)
+            desks.forEach { (inbox, monitor) -> inbox.reconcile(monitor) }
+            disputeConsole(desks)
+            embeddedServer(CIO, host = "127.0.0.1", port = BOT_PORT) {
+                // Independent workers let Regtest process orders during slow explorer lookups.
+                desks.forEach { (inbox, monitor) ->
+                    nostrWorkers(inbox)
+                    fundingWorker(inbox, monitor)
+                }
+                reputationWorker(local, regtest.resolve("rating-orders.txt"))
+                escrowRoutes("local-catalog", testnet3 = true)
+                regtestRoutes(local, core)
+                println("Regtest and Testnet3 ready: ${catalog.listings.size} listings, one mediator.")
+            }.start(wait = true)
+        }
+    }
+}
+
 internal fun startTestnet3Bot() {
     require(System.getenv("LOCALPLEB_ESCROW_CHAIN") == "testnet3")
     require(!System.getenv("LOCALPLEB_OPERATOR_HOME").isNullOrBlank())
@@ -87,10 +121,14 @@ internal fun withOperatorLock(directory: Path, action: () -> Unit) {
     }
 }
 
-private fun runBot(directory: Path, network: Boolean, local: Boolean) {
+private fun localCore(directory: Path): RegtestMonitor {
     val coreData = System.getenv("LOCALPLEB_CORE_DATADIR")?.let { Path.of(it) } ?: directory
     val cli = Path.of(System.getenv("BITCOIN_BIN") ?: "build/escrow-core/bin").resolve("bitcoin-cli")
-    val core = RegtestMonitor(cli, coreData)
+    return RegtestMonitor(cli, coreData)
+}
+
+private fun runBot(directory: Path, network: Boolean, local: Boolean) {
+    val core = localCore(directory)
     core.checkNetwork()
     val mode = when {
         local -> "local-relay"
@@ -101,25 +139,29 @@ private fun runBot(directory: Path, network: Boolean, local: Boolean) {
     if (inbox.encryptedStorage) inbox.reconcile(core)
     if (local) inbox.disputeConsole(core)
     embeddedServer(CIO, host = "127.0.0.1", port = BOT_PORT) {
-        escrowRoutes("$mode-regtest")
         if (network) nostrWorkers(inbox) else operatorRelay(inbox)
         fundingWorker(inbox, core)
         if (local) reputationWorker(inbox)
         if (local && !inbox.encryptedStorage) orderSnapshotWorker(inbox, directory)
-        botRoutes(if (local) inbox else null, core::receipt)
-        routing {
-            get("/tx/{height}/{txid}") {
-                val data = withContext(Dispatchers.IO) {
-                    runCatching {
-                        core.transaction(call.parameters["txid"].orEmpty(), call.parameters["height"]!!.toInt())
-                    }.getOrNull()
-                }
-                call.response.header("Cache-Control", "no-store")
-                if (data == null) call.respondText("Transaction unavailable", status = HttpStatusCode.NotFound)
-                else call.respondText(data, ContentType.Application.Json)
-            }
-        }
+        escrowRoutes("$mode-regtest")
+        regtestRoutes(if (local) inbox else null, core)
     }.start(wait = true)
+}
+
+private fun Application.regtestRoutes(inbox: OperatorInbox?, core: RegtestMonitor) {
+    botRoutes(inbox, core::receipt)
+    routing {
+        get("/tx/{height}/{txid}") {
+            val data = withContext(Dispatchers.IO) {
+                runCatching {
+                    core.transaction(call.parameters["txid"].orEmpty(), call.parameters["height"]!!.toInt())
+                }.getOrNull()
+            }
+            call.response.header("Cache-Control", "no-store")
+            if (data == null) call.respondText("Transaction unavailable", status = HttpStatusCode.NotFound)
+            else call.respondText(data, ContentType.Application.Json)
+        }
+    }
 }
 
 internal fun Application.botRoutes(inbox: OperatorInbox? = null, lookup: (RegtestEscrow, Long) -> RegtestReceipt?) {

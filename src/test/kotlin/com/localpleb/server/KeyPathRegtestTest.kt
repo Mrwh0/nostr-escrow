@@ -432,6 +432,29 @@ class KeyPathRegtestTest {
     }
 
     @Test
+    fun multiSellerRatingPilot() {
+        val nak = System.getenv("NAK_BIN")
+        assumeTrue(!nak.isNullOrBlank() && System.getenv("LOCALPLEB_PG_TEST") == "1")
+        val fixture = System.getenv("LOCALPLEB_RATINGS_FIXTURE")?.takeIf { it.isNotBlank() }?.let { Path.of(it) }
+        val pilot = fixture?.let {
+            require(it.fileName.toString() == "ratings-market")
+            readIdentity(it.resolve("demo-issuer.env"))
+        } ?: operator
+        try {
+            withNode { core, miner ->
+                withMailbox(pilot.pub()) { socket ->
+                    PrivateV6Relay(requireNotNull(nak)).use { market ->
+                        market.seed(emptyList())
+                        RatingPilot(core, miner, socket, pilot, buyer, seller, ::rpc).run(market, fixture)
+                    }
+                }
+            }
+        } finally {
+            pilot.value.fill(0)
+        }
+    }
+
+    @Test
     fun asyncV6DisputedRefundAfterPostgresRestart() = encryptedCycle(direct = false, asyncV6 = true, refund = true)
 
     @Test
@@ -576,9 +599,9 @@ class KeyPathRegtestTest {
         check(process.waitFor(30, TimeUnit.SECONDS) && process.exitValue() == 0)
     }
 
-    private suspend fun withMailbox(block: suspend (Path) -> Unit) {
+    private suspend fun withMailbox(mediator: String = operator.pub(), block: suspend (Path) -> Unit) {
         val socket = Files.createTempDirectory("lp-vault-")
-        fixture("init", socket.toString(), operator.pub())
+        fixture("init", socket.toString(), mediator)
         try {
             block(socket)
         } finally {
@@ -726,6 +749,7 @@ class KeyPathRegtestTest {
             override suspend fun take(binding: String) = checkNotNull(seeds.remove(binding))
         }
         val order = journal.initiate(draft, asyncV6 = asyncV6)
+        assertEquals(asyncV6, order.compactWire)
         val catalog = if (catalogOrder) RehearsalCatalog(buyer.pub(), seller.pub(), operator.pub(),
             listOf(assertNotNull(order.listing))) else null
         val mailbox = if (traderRefund == null) "mailbox.json" else "trader-$traderRefund.json"
@@ -768,6 +792,43 @@ class KeyPathRegtestTest {
             assertTrue(!catalog.copy(buyer = generateRandomKeyPair().first.pub()).accepts(order))
             assertTrue(bot.outbox().isEmpty())
         }
+        val checkDiscussion = catalog != null && asyncV6 && dispute && relay == null
+        if (checkDiscussion) {
+            fun discussion(session: String, text: String) = EventFactory.createUnsignedEvent(
+                seller.pub(), order.rumor.kind, text, {
+                    order.members.forEach { p(it) }
+                    subject(requireNotNull(order.listing).id)
+                    raw("localpleb-trade-chat", "v1:regtest:$session")
+                    raw("localpleb-listing-title", order.title)
+                    raw("client-id", "7")
+                })
+            val offered = discussion(order.invitationId, "Collect on Friday")
+            send(seller, offered)
+            val pending = bot.outbox()
+            assertEquals(2, pending.size)
+            val replies = listOf(buyer, seller).map { trader ->
+                val copy = pending.single { it.tags.single()[1] == trader.pub() }
+                assertNotNull(handleKind1059EventFull(copy, trader))
+            }
+            assertEquals(replies.first().id, replies.last().id)
+            assertEquals(operator.pub(), replies.first().pubkey)
+            assertEquals(offered.tags.dropLast(1), replies.first().tags.dropLast(1))
+            assertEquals(listOf("client-id", "gobot-welcome-v1"), replies.first().tags.last())
+            assertTrue("Gobot" in replies.first().content && "Create escrow" in replies.first().content)
+            bot = restart()
+            send(seller, offered)
+            assertEquals(pending.map { it.id }, bot.outbox().map { it.id })
+            pending.forEach { bot.acknowledge(it.id) }
+            send(buyer, EventFactory.createUnsignedEvent(buyer.pub(), order.rumor.kind, "Other DM", {
+                p(buyer.pub()); p(operator.pub()); subject(requireNotNull(order.listing).id)
+            }))
+            bot = restart()
+            send(seller, offered)
+            assertTrue(bot.csvOrders().isEmpty() && bot.outbox().isEmpty())
+            send(seller, discussion("f".repeat(64), "Another conversation"))
+            assertEquals(2, bot.outbox().size)
+            bot.outbox().forEach { bot.acknowledge(it.id) }
+        }
         send(buyer, order.rumor)
         relay?.publish(wrapMessage(buyer, order.rumor, seller.pub()))
         if (direct) {
@@ -779,7 +840,7 @@ class KeyPathRegtestTest {
         }
         val contract = order.readReply(latest(buyer))
         assertEquals(EscrowPhase.AWAITING_FUNDING, contract.phase)
-        assertEquals(asyncV6, contract.mediatorNonce != null)
+        assertEquals(asyncV6, contract.mediatorPubnonce != null)
         val funding = rpc("sendtoaddress", contract.quote.address, amount.toBigDecimal().movePointLeft(8).toPlainString())
         bot.refresh(core::receipt)
         assertEquals(EscrowPhase.UNCONFIRMED, order.readReply(latest(buyer)).phase)
@@ -792,9 +853,20 @@ class KeyPathRegtestTest {
             bot = restart()
             send(buyer, order.rumor)
             assertEquals(queued, bot.outbox().map { it.id })
-            val sellerHistory = bot.outbox().filter { it.tags.single()[1] == seller.pub() }
-            assertEquals(listOf(EscrowPhase.AWAITING_FUNDING, EscrowPhase.UNCONFIRMED, EscrowPhase.FUNDED),
-                sellerHistory.map { order.readReply(assertNotNull(handleKind1059EventFull(it, seller))).phase })
+            for (trader in listOf(buyer, seller)) {
+                val history = bot.outbox().filter { it.tags.single()[1] == trader.pub() }
+                    .map { assertNotNull(handleKind1059EventFull(it, trader)) }
+                val updates = history.map(order::readReply)
+                assertEquals(listOf(EscrowPhase.AWAITING_FUNDING, EscrowPhase.UNCONFIRMED, EscrowPhase.FUNDED),
+                    updates.map { it.phase })
+                if (asyncV6) {
+                    assertEquals(listOf("pending", "unconfirmed", "confirmed"), history.map {
+                        Json.parseToJsonElement(it.content).jsonObject.getValue("status").jsonPrimitive.content
+                    })
+                    assertEquals(listOf(null, 0, 1), updates.map { it.receipt?.confirmations })
+                    assertEquals(listOf(false, false, true), updates.map { it.signingReady })
+                }
+            }
         }
         if (pending) {
             // Model the previous bot's unsigned REFUND_REQUESTED record, including its original funding revision.
@@ -864,7 +936,7 @@ class KeyPathRegtestTest {
         val advertised = assertNotNull(update.settlement)
         val plan = order.releaseProposal(assertNotNull(update.receipt), update.revision, cooperativeRefund)
         assertEquals(if (pending) order.agentAddresses?.refund else order.agentAddresses?.payout, advertised.destination)
-        assertEquals(funding, plan.fundingTxId)
+        assertEquals(funding, plan.fundingTxid)
         if (agreed || dispute) {
             val id = order.rumor.id
             val consent = if (agreed) {
@@ -898,7 +970,7 @@ class KeyPathRegtestTest {
                     bot = restart()
                     val fulfilled = order.readReply(latest(seller))
                     assertEquals(EscrowPhase.FULFILLED, fulfilled.phase)
-                    assertNotNull(fulfilled.mediatorPartial)
+                    assertNotNull(fulfilled.mediatorPartialSig)
                     fulfilled.revision
                 } else update.revision
                 val command = EscrowCommand.create(EscrowAction.DISPUTE, order.rumor.id, revision)
@@ -925,8 +997,23 @@ class KeyPathRegtestTest {
                             e(id)
                             raw("localpleb-regtest-chat", "v1")
                             order.listing?.let { subject(it.id) }
+                            raw("client-id", "9")
                         })
                     val first = evidence(opener, if (missingRelease) "Delivered, awaiting release" else "Not received")
+                    if (checkDiscussion) {
+                        val before = bot.review(id, award)
+                        assertEquals("Collect on Friday", before.discussion.single().content)
+                        assertTrue(before.evidence.isEmpty())
+                        assertTrue(!before.display().contains("Another conversation") && !before.display().contains("Other DM"))
+                        send(buyer, EventFactory.createUnsignedEvent(buyer.pub(), order.rumor.kind, "Not received yet", {
+                            order.members.sorted().forEach { p(it) }
+                            e(id)
+                            raw("localpleb-regtest-chat", "v1")
+                            subject(requireNotNull(order.listing).id)
+                            raw("client-id", "8")
+                        }))
+                        assertTrue(before.token != bot.review(id, award).token)
+                    }
                     send(opener, first)
                     send(opener, first)
                     val initial = bot.review(id, award)
@@ -936,6 +1023,7 @@ class KeyPathRegtestTest {
                     bot = restart()
                     val review = bot.review(id, award)
                     assertEquals(2, review.evidence.size)
+                    if (checkDiscussion) assertEquals(2, review.discussion.size)
                     val outcome = if (award) "refund" else "payout"
                     assertTrue(bot.disputeCommand("review $id $outcome").contains(review.token))
                     rpc("generatetoaddress", "142", miner)
@@ -1042,7 +1130,7 @@ class KeyPathRegtestTest {
             assertFails { send(seller, signed.copy(type = "escrow.refund").message(order)) }
             assertEquals(EscrowPhase.FUNDED, order.readReply(latest(buyer)).phase)
         }
-        val malformed = signed.copy(partialSignature = "00".repeat(32)).message(order)
+        val malformed = signed.copy(partialSig = "00".repeat(32)).message(order)
         assertFails { send(seller, malformed) }
         if (browser != null) bot.accept(browser.second) else send(seller, contribution)
         if (asyncV6) {
@@ -1050,8 +1138,8 @@ class KeyPathRegtestTest {
             bot = restart()
             send(seller, contribution)
             assertEquals(copies, bot.outbox().map { it.id })
-            assertNotNull(order.readReply(latest(buyer)).mediatorPartial)
-            assertEquals(contract.mediatorNonce, signed.mediatorNonce)
+            assertNotNull(order.readReply(latest(buyer)).mediatorPartialSig)
+            assertEquals(contract.mediatorPubnonce, signed.mediatorPubnonce)
         }
         if (cooperativeRefund && !pending) {
             val competing = order.signFulfillment(update, ready, order.rumor, seller)

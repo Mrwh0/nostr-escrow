@@ -12,24 +12,64 @@ a Compose client or marketplace.
 Use JDK 21. In the separate `lep-protocol` checkout first run
 `./gradlew localRelease`, `sha256sum --check --strict release.sha256` and
 `./gradlew publishToMavenLocal`. This installs
-`org.localpleb:lep-protocol-jvm:0.1.0-regtest.24` locally. Then in this repo:
+`org.localpleb:lep-protocol-jvm:0.1.0-regtest.29` locally. Then in this repo:
 
 ```sh
 ./gradlew verifyLep test distZip
 python3 -B scripts/test_encrypted_orders.py
 ```
 
-## Testnet3 (experimental)
+Regtest.28 uses compact wire 7 for new seller-last v6 orders. The original
+authenticated initiation selects the encoding for all replies, including
+after a PostgreSQL restart. Do not switch an open order between formats.
+Stored `mediatorNonce` and `mediatorPartial` names remain unchanged. No
+change to Testnet3, fees, authorizations, dispute delays or recovery rules.
+
+## One mediator for Regtest and Testnet3
+
+Use `--catalog-bot --local-relay` for LocalPleb. One process, Nostr identity,
+operator-approved catalog and dispute console serve both chains. Traders
+select only the Bitcoin network. Both mailboxes must match the catalog's
+operator key before startup. Requests are checked against the signed network
+and later messages against the stored order ID. The console routes by order
+ID and rejects unknown or ambiguous IDs.
+
+Build `./gradlew installDist`. Start disconnected Core, the local NIP-17
+relay and both encrypted PostgreSQL clusters. For **new** mailboxes only,
+follow the initialization instructions below with the same test identity
+file but different homes. Keep the database keys, journals and backups
+separate. Never reinitialize an existing mailbox to change its identity.
+
+```sh
+export LOCALPLEB_OPERATOR_HOME=/private/regtest-home
+export LOCALPLEB_TESTNET3_HOME=/private/testnet3-home
+export LOCALPLEB_CATALOG=/private/catalog-policy.json
+export LOCALPLEB_CORE_DATADIR=/private/core-data
+export BITCOIN_BIN=/path/to/core/bin
+build/install/nostr-escrow/bin/nostr-escrow --catalog-bot --local-relay
+```
+
+`GET http://127.0.0.1:8788/health` lists both networks after startup.
+The HTTP preview and transaction routes remain Regtest-only. Do not start
+another bot or the preauthorization desk for this identity.
+
+For multi-seller rehearsals the optional `regtestSellers` catalog field maps
+up to 20 additional seller public keys (hex) to 1-10 signed product events
+each. Only v6 Regtest orders from the pinned buyer for those exact events
+are accepted. This does not authorize direct orders, Testnet3 orders or
+legacy invitations for those sellers. Never populate it from a live feed.
+
+## Testnet3 only (experimental)
 
 Use `./gradlew installDist` and run `build/install/nostr-escrow/bin/nostr-escrow --check-testnet3`
 for a read-only genesis and tip check. No Bitcoin Core installation, wallet
 RPC, SSH or Blockstream key is needed. This mode uses the existing local
 NIP-17 relay, not public Nostr discovery. It does not start a second relay.
 
-For a new Testnet3 deployment use a distinct operator identity file (mode
-0600, same `NOSTR_PARTICIPANT_NPUB` and `NOSTR_PARTICIPANT_NSEC` format as
-Regtest) and a catalog in the format below, signed by the test seller and
-pinning the Testnet3 operator. Do not reuse the Regtest keys, home or catalog.
+For a new Testnet3 mailbox use the operator identity file (mode 0600,
+`NOSTR_PARTICIPANT_NPUB` and `NOSTR_PARTICIPANT_NSEC`) matching the approved
+catalog. Use a dedicated Testnet3 home. For combined mode, stop after
+`--verify` and use the combined command above rather than starting this bot.
 In a dedicated shell, with `IDENTITY_FILE` and `CATALOG_FILE` set to absolute
 paths, run from this repository:
 
@@ -206,6 +246,16 @@ signing round once committed. This cannot revoke a previously signed spend.
 
 ### V6 marketplace ratings (opt-in Regtest)
 
+`KeyPathRegtestTest.multiSellerRatingPilot` runs a separate exercise using
+fresh Core, encrypted PostgreSQL and a temporary relay. By default it uses
+fresh traders. The optional `LOCALPLEB_RATINGS_FIXTURE` points only to
+LocalPleb's disposable `ratings-market` test directory (20 BIP-39 test
+clients, signed NIP-15 events and the test mediator's `demo-issuer.env`
+with its matching `demo-issuer.pub` hex key). Never point it at user accounts or set
+it on a running service. `LOCALPLEB_RATING_EXTRA` selects 0-10 additional
+payouts. The test exports a full signed seller snapshot after checking
+reversal and reinstatement; it does not contact a live marketplace.
+
 Use the same operator identity, home, private relay and disconnected Core as
 dispatch. `pilot.json` is a JSON array of 1–32 local v6 policy objects
 (`{"terms": ...}`). The terms identify the orders; the current attempt and
@@ -217,9 +267,22 @@ bin/nostr-escrow --ratings-regtest-v6 pilot.json 17879
 ```
 
 This previews the aggregate locally. To publish, set `LOCALPLEB_RATING_ORDERS`
-to the exact comma-separated order IDs and `LOCALPLEB_RATING_IDENTITY_FILE`
-to a separate owner-only issuer file. Never reuse an issuer with another
-pilot or the legacy worker: each batch replaces that issuer's entire snapshot.
+to the exact comma-separated order IDs. The mediator signs `cooperation-v1`
+with its existing Nostr identity, not a Bitcoin wallet key. Unset the obsolete
+`LOCALPLEB_RATING_IDENTITY_FILE` to acknowledge that change. No second
+identity file is needed. The client trusts the same mediator npub.
+
+`--catalog-bot --local-relay` and `--regtest-bot --local-relay` use the same
+opt-in list (1-32 Regtest order IDs) for a worker that runs once per minute.
+For `--catalog-bot` only, leave `LOCALPLEB_RATING_ORDERS` unset to reload
+`regtest-bot/rating-orders.txt` from the Regtest operator home each minute.
+Atomically replace this private file (mode `0600`, one full order ID per
+line). A missing, empty or invalid file, or a reference not found in the
+Regtest mailbox, pauses writes without retracting existing scores. A valid
+replacement removes contributions for omitted orders. No automatic backfill.
+The Testnet3 mailbox is excluded. Use **one** writer per mediator and market:
+each batch replaces that mediator's entire snapshot. The following one-shot
+alternative is for the preauthorization desk, not the catalog worker.
 
 ```sh
 bin/nostr-escrow --publish-ratings-regtest-v6 pilot.json 17879 7777
@@ -448,6 +511,23 @@ The local relay mode requires encrypted PostgreSQL. Do not enable Screen
 logging: `review ORDER_ID refund|payout` displays private evidence. Use
 `history ORDER_ID` for references. An `award` is a real operator decision,
 not a preview. Never accept one from incoming relay text.
+
+Gobot welcomes both traders on the first live message in a new mediated
+listing chat. Its two encrypted copies and the incoming wrap are saved
+together. The operator does not greet old history on startup, private
+DMs, or an existing order. The welcome is not part of the traders' evidence.
+
+For listed trades the encrypted catalog bot can also show available
+three-person discussion in `review`. It checks the authenticated sender,
+ordered roles, network, exact listing and invitation for pre-contract
+messages. After initiation ordinary group messages use the exact order ID.
+The mailbox retains original encrypted wraps, up to 32 context messages per
+trader per discussion, with a separate limit of 1,500 discussions. Relay
+gaps, older clients and storage limits can leave context incomplete.
+The review token covers context IDs as well as formal evidence. Group chat
+is untrusted testimony, not a command, proof of delivery or consent. It
+does not replace the explicit `/evidence` required for an award. Never
+export private messages to an external reviewer without authorization.
 
 For a v5 spend broadcast by the traders, use `settlement ORDER_ID` in the
 local console. Startup and the funding worker check missing deposits against
