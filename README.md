@@ -1,7 +1,7 @@
 # Nostr escrow mediator
 
 Standalone Kotlin/JVM operator for LEP-01, LEP-02 and LEP-03 on disconnected
-Bitcoin Core regtest, with opt-in seller-last v6 on Testnet3 via Blockstream.
+Bitcoin Core regtest, with opt-in seller-last v6 on a separate Testnet3 Core node.
 The mediator receives NIP-17 messages, observes funding,
 verifies signed settlements, delivers encrypted replies and supports a local
 dispute console. It does not operate a shop, hold participant keys or require
@@ -19,22 +19,41 @@ Use JDK 21. In the separate `lep-protocol` checkout first run
 python3 -B scripts/test_encrypted_orders.py
 ```
 
+## Hosted marketplace
+
+Hosted Gobot accepts valid seller-last v6 requests from any two distinct
+traders. No seller registration, approved buyer, product list or activation
+date is required. This applies equally to Regtest and Testnet3. The network
+comes from the authenticated request, never the product name. LEP checks
+the original signed listing, amount, roles and terms. A listing author who
+funds must have signed that direction. A private DM or negotiation cannot
+create a contract. The mediator does not fetch products from a marketplace.
+
+On startup the authenticated inbox replays outstanding requests, including
+valid unexpired requests previously ignored by the rehearsal catalog.
+Existing order IDs keep their original terms and nonce. Only the offline
+rehearsals and explicit delivery fixture below use catalog files.
+
 ## Remote inboxes with disconnected Regtest
 
 Build and run Gobot from this checkout. For an existing hosted operator
 with disconnected Core already running:
 
 ```sh
-./gradlew verifyLep installDist
+# Only for a development home with no active release:
+# ./gradlew verifyLep installDist
 sh scripts/start_gobot.sh
 curl -fsS http://127.0.0.1:8788/health
 ```
 
 The launcher uses `~/.local/share/nostr-escrow/hosted` by default, not
 the old standalone operator or a Gradle cache. It expects the existing
-encrypted operator home, `catalog.json`, `bin/bitcoin-cli` and `core/`
+encrypted operator home, `bin/bitcoin-cli` and `core/`
 (the parent of the running node's `regtest/`, or a link to that parent).
-Override those paths with the variables below. It verifies storage and
+Override those paths with the variables below. The launcher uses the
+operator home's `current/bin/nostr-escrow` when deployed. Only homes
+without a `current` entry fall back to `build/install`; a dangling link
+fails startup. It verifies storage and
 authenticated reads before starting `screen -r escrow-bot`. Allow a few
 seconds for `remote-inboxes-regtest` health. Do not rebuild the installation
 while its worker is running. Keep private state and backups outside Git.
@@ -54,13 +73,12 @@ set shared with the clients, for example:
 
 ```sh
 export LOCALPLEB_OPERATOR_HOME=/private/regtest-home
-export LOCALPLEB_REGTEST_CATALOG=/private/regtest-policy.json
 export LOCALPLEB_CORE_DATADIR=/private/regtest-core
 export BITCOIN_BIN=/path/to/bitcoin/bin
 build/install/nostr-escrow/bin/nostr-escrow --check-localpleb-inbox --auth-reads
 ```
 
-This one-shot check validates the disconnected chain, catalog identity,
+This one-shot check validates the disconnected chain, encrypted identity,
 encrypted mailbox and empty outbox, then authenticates a recipient read.
 It verifies the operator's current signed list or signs a preview in memory.
 It does not publish, process orders or start the settlement worker.
@@ -72,7 +90,9 @@ the stored event, skips an identical list and refuses a different one.
 It does not update other providers. Before starting the worker, the optional
 `--check-localpleb-delivery <wrap-id> --auth-reads` verifies a prearranged
 `LocalPleb delivery check` message in the newest 200 wraps from the
-configured buyer, with exactly the three catalog participants as `p` tags.
+configured buyer, with exactly the three fixture participants as `p` tags.
+Only this fixture check needs `LOCALPLEB_REGTEST_CATALOG` or
+`LOCALPLEB_TESTNET3_CATALOG`, depending on the selected mailbox.
 It prints only the verified rumor ID, not message contents, and never
 processes orders. After registration, start the worker:
 
@@ -89,9 +109,105 @@ reconnects. It never authenticates anonymous writes. The alternative
 `--regtest-bot --remote-inboxes` accepts a comma-separated list in
 `LOCALPLEB_REMOTE_INBOXES` for other providers without authenticated reads.
 The HTTP monitor is not a Nostr relay. This
-mode does not start Testnet3, a reputation publisher or a local relay.
+mode does not start Testnet3 or a local relay. Public reputation delivery
+is off unless explicitly enabled as described below.
 
-## One mediator for Regtest and Testnet3
+## Testnet3 Core
+
+Android and Wasm use Blockstream. Gobot uses **only the operator's Core**
+for Testnet3, in both local and hosted relay modes. Keep RPC on loopback
+(`127.0.0.1:18332`), with `txindex=1`, a synced tip and active peers.
+Use Bitcoin Core 29 with wallet support. No inbound RPC, walletnotify,
+ZMQ or explorer fallback is required.
+
+Run `./gradlew installDist` for a development install. Use the same release
+for the checks and worker. By default Gobot runs `bitcoin-cli` on this
+machine. If Core is on another machine, set these two variables in the
+operator environment before starting Gobot:
+
+```sh
+export LOCALPLEB_TESTNET3_SSH=blackbox
+export LOCALPLEB_TESTNET3_CLI=/absolute/path/on/node/to/bitcoin-cli
+bot=build/install/nostr-escrow/bin/nostr-escrow
+"$bot" --check-testnet3
+```
+
+The SSH host must already be trusted and support noninteractive login.
+Use a dedicated account with an owner-only `~/.ssh` directory. SSH reuses
+its connection for 30 seconds. The CLI reads its normal node-local
+configuration; RPC passwords and cookies do not travel to the bot. RPC
+parameters, including signed transactions, go over stdin.
+
+**One-time provisioning on the node**, after checking the network and
+`listwalletdir`: create a new blank watch-only descriptor wallet only
+if `gobot-testnet3-watch` does not already exist.
+
+```sh
+bitcoin-cli -testnet -rpcconnect=127.0.0.1 -rpcport=18332 -named createwallet \
+  wallet_name=gobot-testnet3-watch disable_private_keys=true blank=true \
+  descriptors=true load_on_startup=true
+```
+
+For an existing unloaded wallet use `loadwallet gobot-testnet3-watch true`
+instead. Check `"$bot" --check-testnet3-wallet` from the bot host. Gobot
+requires this exact wallet, private keys disabled, no external signer, no
+scan in progress and the same processed tip as Core. It does not create,
+load, unload, sign with or unlock wallets. When multiple wallets are loaded,
+use `-rpcwallet=mediator_wallet` explicitly for unrelated funding operations.
+
+Gobot imports an inactive `addr(...)` descriptor for each approved escrow
+before issuing the quote and checks existing contracts at startup. The
+descriptor timestamp comes from the signed order, not the restart time.
+Core may rescan historical blocks. Keep watch-wallet backups current after
+imports. These descriptors reveal contract addresses, not participant keys.
+The worker polls every minute and rechecks before settlement. It validates
+the exact UTXO against transaction bytes, checks the active block and uses
+txindex for releases and both trader recovery outcomes, even after a sweep.
+RPC failures pause verification; a timeout does not establish non-payment.
+Check the original txid before retrying. Never replace the encrypted order
+database or nonce journal with a wallet backup.
+
+## Hosted Testnet3
+
+Complete [Testnet3 Core](#testnet3-core) first. For the **same** mediator operating both networks, use one hosted process
+instead of running two bots. Stop the previous worker before switching.
+Keep the existing Regtest home and set the absolute Testnet3 home:
+
+```sh
+export LOCALPLEB_TESTNET3_HOME=/private/testnet3-home
+export LOCALPLEB_PUBLISH_RATINGS=0
+sh scripts/start_gobot.sh --with-testnet3
+curl -fsS http://127.0.0.1:8788/health
+```
+
+The launcher checks both existing stores and authenticated reads before
+starting `--marketplace-bot --localpleb-inbox --auth-reads`. Verify the active
+release supports these flags. Health should report `remote-inboxes-marketplace`
+and both chains. The default launcher remains Regtest-only. Both encrypted
+homes must hold the same mediator identity. Hosted catalog environment
+variables are ignored by the worker, including the old `--catalog-bot` alias.
+One NIP-42 reader handles history and live delivery; each mailbox validates
+the order network and keeps its own settlement monitor and pending copies.
+Do not switch a local mailbox to the hosted transport with pending replies.
+An existing Regtest `ratings-auto` marker does not opt Testnet3 into public
+ratings. Choose `0` to pause publication or `auto` after approval for both.
+
+For a **Testnet3-only** operator, use the dedicated home and variables in
+the Testnet3 section. With the encrypted cluster started and verified, use
+`--check-localpleb-inbox --auth-reads` and the separate registration step
+above if needed. Run `--testnet3-bot --localpleb-inbox --auth-reads` instead
+of `--testnet3-bot --local-relay`. Health is on `127.0.0.1:8789/health`.
+Never start this mode alongside the combined bot.
+Keep ratings off for a single-chain worker if this issuer has a combined history.
+
+To roll back before accepting live Testnet3 orders, stop the combined
+worker, restore the previous release selection and run the launcher without
+`--with-testnet3`. Keep both databases and the watch wallet intact. If there
+are live Testnet3 obligations, keep a compatible monitor operating for them;
+Regtest-only mode cannot settle them. Do not publish single-chain scores
+over a combined issuer history.
+
+## Local rehearsal for Regtest and Testnet3
 
 LocalPleb's `scripts/start_local_escrow.sh` uses `--catalog-bot --local-relay`.
 The operator runs one process with one Nostr identity, one offline catalog,
@@ -123,7 +239,7 @@ listings and direct-order limits approved for **both** test networks. The
 combined command does not merge per-chain catalog files. It acquires both
 maintenance locks, checks the two encrypted identities against the catalog
 and reconciles both chains before serving. Both chains must be available
-at startup. Testnet3 uses Blockstream; see the privacy notes below.
+at startup. Testnet3 requires [its own Core](#testnet3-core).
 
 `GET http://127.0.0.1:8788/health` reports `local-catalog` and both network
 names after startup, not live chain freshness. HTTP quotes, previews, status
@@ -135,10 +251,8 @@ either home. Use that home's network-specific settings for backups.
 
 ## Testnet3 only (experimental)
 
-Use `./gradlew installDist` and run `build/install/nostr-escrow/bin/nostr-escrow --check-testnet3`
-for a read-only genesis and tip check. No Bitcoin Core installation, wallet
-RPC, SSH or Blockstream key is needed. This mode uses the existing local
-NIP-17 relay, not public Nostr discovery. It does not start a second relay.
+Complete the [Core checks](#testnet3-core) first. The local command below uses the
+existing local NIP-17 relay. For hosted delivery see [Hosted Testnet3](#hosted-testnet3).
 
 For a new Testnet3 deployment use a test identity file (mode 0600,
 `NOSTR_PARTICIPANT_NPUB` and `NOSTR_PARTICIPANT_NSEC`) matching the approved
@@ -161,16 +275,9 @@ build/install/nostr-escrow/bin/nostr-escrow --testnet3-bot --local-relay
 
 Keep these variables set for all database operations. The private cluster
 is under `testnet3-bot/secure-pg`. The process uses loopback port 8789 and
-the existing dispute console. It sends signed transactions to Blockstream
+the existing dispute console. It submits signed transactions to Core
 only after LEP authorization. It does not sweep fees. Preserve the database,
 keys and one-use nonce journal; never roll a signing device back to a snapshot.
-
-The operator checks the selected genesis, stable tip, block membership,
-transaction bytes, script, amount, outpoint and spend status. Blockstream
-can observe address queries and can misreport inclusion. API errors are
-not confirmations. If broadcasting times out, inspect the original txid;
-do not create a replacement order. Running beside Core with loopback RPC
-is a planned alternative, not part of this mode.
 
 The optional `regtestSellers` catalog maps up to 20 additional seller
 public keys (hex) to 1-10 signed products each. These approvals only cover
@@ -193,7 +300,9 @@ one of the two traders. An author who funds must explicitly sign that
 direction. The existing LEP amount, network, role, time, fee and nonce
 checks still apply. A counterparty needs a reachable NIP-17 inbox and
 their own keys to participate; receiving a contract does not mean they
-accepted or delivered anything. No payment or rating is automatic.
+accepted or delivered anything. Admission does not pay or score an order.
+With [automatic ratings](#automatic-marketplace-ratings) enabled, a newly
+admitted escrow can count only after a qualifying confirmed settlement.
 
 Limit the pilot to 32 unexpired generic requests across the mailbox and
 30 per initiator, including completed requests until their original
@@ -203,7 +312,7 @@ day). They reference the exact initiation and carry `capacity_reached` or
 `funding_direction_required`. Replays do not create a contract. A new
 purchase needs a fresh invitation. Invalid, stale, pre-activation or wrong-chain requests do not
 trigger these replies. The pilot does not authorize preapprovals, Testnet3
-orders, legacy requests or public ratings.
+orders or legacy requests. Public rating delivery is a separate opt-in.
 
 Remove `genericRegtestSince` and restart with the catalog to close the
 pilot to new requests. Already admitted orders retain their admission
@@ -364,18 +473,39 @@ the recipient can complete this script path. Retry the exact same decision
 after interrupted delivery. The desk rejects a different outcome or new
 signing round once committed. This cannot revoke a previously signed spend.
 
-### Automatic marketplace ratings (opt-in Regtest)
+### Automatic marketplace ratings
 
-`--regtest-bot --local-relay` and `--catalog-bot --local-relay` can sign
-kind 30382 aggregates with the existing encrypted Regtest mediator identity.
-The combined worker reads only the Regtest approval list and verified
-Regtest settlements. No second signing key is needed. Only the
-marketplace at `ws://127.0.0.1:7777` receives these scores, not the private
-relay. Testnet3, public relay mode and unencrypted mailboxes are excluded.
+One NIP-85 kind 30382 per trader, signed by the existing mediator. The
+`d` tag is the trader's hex public key, not an order or network. The
+combined catalog worker gathers eligible orders across the encrypted
+Regtest and Testnet3 mailboxes, then rebuilds one score. Ambiguous IDs,
+different issuers or a missing refresh for an approved source pause the
+batch. A reorg removes only the affected contributions. If eligibility
+changes later, update the operator's selection, not the Nostr address.
 
-With both traders' consent, place the **complete** set of approved Regtest
+For automatic development ratings set `LOCALPLEB_PUBLISH_RATINGS=auto`
+at startup. For persistent activation with `scripts/start_gobot.sh`, use
+an empty owner-only `regtest-bot/ratings-auto` file under the operator home.
+An explicit environment setting overrides this marker. Start with `0`
+to stop hosted publication. Do not combine automatic mode with a manual
+order list or a separate signing identity. Inform participants that
+confirmed development outcomes contribute to public trader scores.
+
+Only new escrows admitted while automatic mode is on are enrolled. The
+encrypted mailbox journals enrollment with the contract. Existing orders,
+replays, greetings and private purchases are not enrolled retroactively.
+Restart does not reset enrollment. Neither a new order nor a pending spend
+earns credit. The worker signs cumulative replacements once confirmed.
+One worker must own the complete history for a given issuer.
+Use the combined catalog command for
+two chains; never let a single-chain worker replace their combined totals.
+
+### Manual pilot alternative
+
+With both traders' consent, place the **complete** set of approved
 order IDs (not listing or transaction IDs) in `rating-orders.txt` inside
-the active `regtest-bot` directory. Use 1-32 distinct lowercase 64-hex
+the active `regtest-bot` directory (also for combined mode), or in
+`testnet3-bot` for a Testnet3-only worker. Use 1-32 distinct lowercase 64-hex
 IDs, one per line, mode `0600`. Replace the file atomically; for example,
 with `dir` set to that directory and two approved orders:
 
@@ -400,6 +530,35 @@ confirmed dispute counts only against the loser. A reorg retracts just
 the affected contributions. Removing a file stops future syncs; it does
 not delete prior assertions from the relay. Never run multiple writers
 for the same issuer and marketplace.
+
+### Public rating delivery
+
+Local modes default to `ws://127.0.0.1:7777`. Remote inbox mode defaults
+to no publisher. `LOCALPLEB_PUBLISH_RATINGS=auto` (new admissions) or
+`LOCALPLEB_PUBLISH_RATINGS=1` (manual list) sends the totals to
+`wss://nostr.read-books.org` instead. The issuer's
+public key must be in the market's `mediators.allow`. Never run separate
+workers for subsets of the same issuer's history: use the combined bot.
+Neither the issuer nor the market is derived from inbox advertisements.
+For a complete approved batch the publisher checks
+the latest verified assertion on each market and sends the same signed
+copy only to markets missing that revision. Incomplete reads pause the
+batch. A zero-count withdrawal has no rank.
+
+The publisher reads 100 events **per page**, not per issuer. It repeats
+the oldest second on full pages so tied events cannot be skipped. If a
+whole page shares a timestamp, it requests up to 600 events ending at
+that second and waits for the relay's end-of-stored-events marker. A
+missing boundary, 600 events in one second, or a read exceeding the
+one-minute budget per market leaves the batch for retry without writes.
+New writes are paced below five per second on hosted markets and below
+100 per second on loopback. These checks do not block escrow processing.
+
+A signature authenticates the mediator's statement, not public proof of
+the underlying trades. Development totals may include test coins. No
+transaction, order, network, counterparty or chat data is in the assertion.
+The two-market test uses disposable keys and maps both example URLs to
+private loopback fixtures.
 
 ### Standalone v6 marketplace ratings (opt-in Regtest)
 
@@ -570,7 +729,7 @@ LOCALPLEB_PG_TEST=1 LOCALPLEB_CORE_TEST=1 ./gradlew test \
   --tests '*ReputationTest*'
 ```
 
-Expect eight tests with no skips. The batch interleaves two payouts and two
+Expect ten tests with no skips. The batch interleaves two payouts and two
 agreed refunds for the same listing, reopens the encrypted mailbox, checks
 signed kind-30382 counts across a reorg, then spends the four recovered
 fee outputs to a new disconnected Core address. The live listener test

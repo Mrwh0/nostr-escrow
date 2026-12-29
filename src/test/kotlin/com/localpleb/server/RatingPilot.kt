@@ -96,7 +96,7 @@ internal class RatingPilot(
             val catalog = RehearsalCatalog(buyer.pub(), original.pub(), operator.pub(), listOf(listing(original)),
                 regtestSellers = actors.mapKeys { it.key.pub() })
             fun open() = OperatorInbox(operator, socket.resolve("unused.json"), network = true, localAgents = true,
-                settlement = core::settle, lookup = core::receipt, catalog = catalog,
+                settlement = core::settle, lookup = core::receipt, admission = catalog,
                 encrypted = EncryptedOrders(socket, socket.resolve(".env")))
             var bot = open()
             fun send(key: PrivateKey, message: NostrEnvelope) = bot.accept(wrapMessage(key, message, operator.pub()))

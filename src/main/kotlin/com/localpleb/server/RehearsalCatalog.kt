@@ -4,7 +4,6 @@ import com.localpleb.shared.bitcoin.BitcoinNetwork
 import com.localpleb.shared.crypto.util.sha256
 import com.localpleb.shared.escrow.OrderRequest
 import com.localpleb.shared.escrow.PreauthorizedEscrow
-import com.localpleb.shared.escrow.expired
 import com.localpleb.shared.nostr.models.NostrEnvelope
 import com.localpleb.shared.nostr.models.ProductContent
 import kotlinx.serialization.Serializable
@@ -16,11 +15,11 @@ private val productJson = Json { ignoreUnknownKeys = true }
 /** Offline operator allowlist, never fetched from the marketplace relay. */
 @Serializable
 internal data class RehearsalCatalog(
-    val buyer: String, val seller: String, val operator: String, val listings: List<NostrEnvelope>,
+    val buyer: String, val seller: String, override val operator: String, val listings: List<NostrEnvelope>,
     val directLimitSat: Long = 0,
     val genericRegtestSince: Long? = null,
     val regtestSellers: Map<String, List<NostrEnvelope>> = emptyMap()
-) {
+) : OrderAdmission {
     init {
         require(listings.size in 1..10 && listings.distinctBy { it.id }.size == listings.size)
         require(listOf(buyer, seller, operator).distinct().size == 3)
@@ -42,10 +41,6 @@ internal data class RehearsalCatalog(
         }
     }
 
-    private fun current(order: OrderRequest, now: Long) =
-        order.precommitted && order.mediator == operator && order.rumor.createdAt <= now + 60 &&
-            !order.expired(now) && !order.order.exampleAmount
-
     fun accepts(order: OrderRequest, now: Long = Clock.System.now().epochSeconds): Boolean {
         if (!current(order, now) || order.initiator != buyer) return false
         val listing = order.listing ?: return order.counterparty == seller && order.order.sats in 1L..directLimitSat
@@ -62,9 +57,7 @@ internal data class RehearsalCatalog(
     // when the listing author is the funder, just as in the pinned catalog.
     fun genericTerms(order: OrderRequest, now: Long = Clock.System.now().epochSeconds): Boolean {
         if (order.network != BitcoinNetwork.REGTEST || !order.asyncV6 || !current(order, now)) return false
-        val listing = order.listing ?: return true
-        return listing.pubkey == order.counterparty || (listing.pubkey == order.initiator &&
-            productJson.decodeFromString<ProductContent>(listing.content).authorFunds == true)
+        return order.hasFundingDirection()
     }
 
     fun genericOpen(order: OrderRequest, now: Long = Clock.System.now().epochSeconds): Boolean {
@@ -73,7 +66,7 @@ internal data class RehearsalCatalog(
             now >= start && order.rumor.createdAt >= start
     }
 
-    fun acceptsChat(thread: TradeContext, createdAt: Long): Boolean {
+    override fun acceptsChat(thread: TradeContext, createdAt: Long): Boolean {
         val now = Clock.System.now().epochSeconds
         if (createdAt > now + 60) return false
         if (thread.members == listOf(buyer, seller, operator) && listings.any { it.id == thread.listing }) return true

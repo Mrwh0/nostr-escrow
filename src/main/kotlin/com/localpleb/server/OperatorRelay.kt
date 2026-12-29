@@ -77,15 +77,17 @@ internal fun loadOperator(
     val key = if (encrypted != null) parseIdentity(encrypted.identity())
         else readIdentity(Path.of(requireNotNull(System.getenv("ESCROW_IDENTITY_FILE")) { "Set ESCROW_IDENTITY_FILE" }))
     val mailbox = if (mode == "isolated") "mailbox.json" else "$mode-mailbox.json"
-    val catalog = if (encrypted != null) sharedCatalog ?: System.getenv("LOCALPLEB_${core.chain.id.uppercase()}_CATALOG")?.let {
-        Json.decodeFromString<RehearsalCatalog>(Files.readString(Path.of(it)))
-    } else null
-    if (mode == "remote-inboxes") {
-        require(core.chain == BitcoinNetwork.REGTEST && catalog != null) { "Set LOCALPLEB_REGTEST_CATALOG" }
+    val admission = when (mode) {
+        "remote-inboxes" -> Marketplace(key.xOnlyPublicKey().value.toHexString())
+        "local-relay" -> sharedCatalog ?: System.getenv("LOCALPLEB_${core.chain.id.uppercase()}_CATALOG")?.let {
+            Json.decodeFromString<RehearsalCatalog>(Files.readString(Path.of(it)))
+        }
+        else -> null
     }
     return OperatorInbox(key, directory.resolve(mailbox), mode != "isolated",
         localAgents = encrypted != null, settlement = core::settle, lookup = core::receipt, encrypted = encrypted,
-        recoveryOnly = encrypted != null && catalog == null, catalog = catalog, chain = core.chain)
+        recoveryOnly = encrypted != null && admission == null, admission = admission, chain = core.chain,
+        automaticRatings = System.getenv("LOCALPLEB_PUBLISH_RATINGS") == "auto", watch = core::watch)
 }
 
 internal fun Application.orderSnapshotWorker(inbox: OperatorInbox, directory: Path) {

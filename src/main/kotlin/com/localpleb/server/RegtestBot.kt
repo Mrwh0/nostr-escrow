@@ -29,6 +29,7 @@ import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 
 private const val BOT_PORT = 8788
+private val publishRatings get() = System.getenv("LOCALPLEB_PUBLISH_RATINGS") in setOf("1", "auto")
 internal val localOrigin = Regex("""https?://(localhost|127\.0\.0\.1)(:[0-9]+)?""")
 private val reference = Regex("[0-9a-f]{64}")
 
@@ -56,33 +57,44 @@ internal fun stateDirectory(home: Path): Path {
     return if (Files.exists(legacy)) legacy else current
 }
 
-internal fun startCatalogBot() {
+private fun selectHosted(inboxes: RemoteInboxes) {
+    require(inboxes.authenticate && inboxes.urls == listOf(HOSTED_INBOX))
+    selectRelayConfig(RelayConfig(local = false, publicUrls = inboxes.urls))
+}
+
+internal fun startCombinedBot(hosted: RemoteInboxes? = null) {
     fun configured(name: String) = Path.of(requireNotNull(System.getenv(name)) { "Set $name" }).also {
         require(it.isAbsolute) { "$name must be an absolute path" }
     }
     val regHome = configured("LOCALPLEB_OPERATOR_HOME")
     val testHome = configured("LOCALPLEB_TESTNET3_HOME")
-    val catalog = Json.decodeFromString<RehearsalCatalog>(Files.readString(configured("LOCALPLEB_CATALOG")))
+    hosted?.let(::selectHosted)
+    val rehearsal = if (hosted == null) {
+        Json.decodeFromString<RehearsalCatalog>(Files.readString(configured("LOCALPLEB_CATALOG")))
+    } else null
     val directory = stateDirectory(regHome)
     val core = localCore(directory)
-    val explorer = TestnetMonitor()
-    withCatalogBot(regHome, testHome, catalog, core, explorer) { local, test ->
-        disputeConsole(listOf(local to core, test to explorer))
+    val testnet = TestnetMonitor()
+    withCombinedBot(regHome, testHome, rehearsal, core, testnet) { local, test ->
+        disputeConsole(listOf(local to core, test to testnet))
         embeddedServer(CIO, host = "127.0.0.1", port = BOT_PORT) {
-            nostrWorkers(local, test)
+            nostrWorkers(local, test, hosted)
             fundingWorker(local, core)
-            fundingWorker(test, explorer)
-            reputationWorker(local, directory.resolve("rating-orders.txt"))
-            escrowRoutes("local-catalog")
+            fundingWorker(test, testnet)
+            if (hosted == null || publishRatings) {
+                reputationWorker(local, directory.resolve("rating-orders.txt"), second = test, hosted = publishRatings)
+            }
+            escrowRoutes(if (hosted == null) "local-catalog" else "remote-inboxes-marketplace")
             regtestRoutes(local, core)
         }.start(wait = true)
     }
 }
 
-internal fun withCatalogBot(
-    regHome: Path, testHome: Path, catalog: RehearsalCatalog, core: RegtestMonitor, explorer: TestnetMonitor,
+internal fun withCombinedBot(
+    regHome: Path, testHome: Path, rehearsal: RehearsalCatalog?, core: RegtestMonitor, testCore: TestnetMonitor,
     run: (OperatorInbox, OperatorInbox) -> Unit
 ) {
+    val mode = if (rehearsal == null) "remote-inboxes" else "local-relay"
     require(!Files.isSameFile(regHome, testHome)) { "Separate operator homes required" }
     require(Files.notExists(stateDirectory(testHome)) && Files.notExists(regHome.resolve("testnet3-bot")))
     val regtest = stateDirectory(regHome)
@@ -92,29 +104,40 @@ internal fun withCatalogBot(
     withOperatorLock(regtest) {
         withOperatorLock(testnet) {
             // Authenticate both identities before any chain lookup, replay or queued delivery.
-            val local = loadOperator(regtest, "local-relay", core, regHome, catalog)
-            val test = loadOperator(testnet, "local-relay", explorer, testHome, catalog)
+            val local = loadOperator(regtest, mode, core, regHome, rehearsal)
+            val test = loadOperator(testnet, mode, testCore, testHome, rehearsal)
+            require(local.operator == test.operator) { "Both mailboxes must use the same mediator" }
             core.checkNetwork()
             local.reconcile(core)
-            test.reconcile(explorer)
+            test.reconcile(testCore)
             run(local, test)
         }
     }
 }
 
-internal fun startTestnet3Bot() {
+internal fun startTestnet3Bot(hosted: RemoteInboxes? = null) {
     require(System.getenv("LOCALPLEB_ESCROW_CHAIN") == "testnet3")
     require(!System.getenv("LOCALPLEB_OPERATOR_HOME").isNullOrBlank())
     val directory = operatorHome.resolve("testnet3-bot")
     require(!Files.exists(stateDirectory(operatorHome)))
+    hosted?.let(::selectHosted)
     withOperatorLock(directory) {
         val monitor = TestnetMonitor()
-        val inbox = loadOperator(directory, "local-relay", monitor)
+        val inbox = loadOperator(directory, if (hosted == null) "local-relay" else "remote-inboxes", monitor)
         inbox.reconcile(monitor)
         inbox.disputeConsole(monitor)
         embeddedServer(CIO, host = "127.0.0.1", port = 8789) {
-            nostrWorkers(inbox)
+            if (hosted != null) routing {
+                get("/health") {
+                    call.respondText("""{"network":"testnet3","mode":"remote-inboxes-testnet3"}""",
+                        ContentType.Application.Json)
+                }
+            }
+            nostrWorkers(inbox, remote = hosted)
             fundingWorker(inbox, monitor)
+            if (hosted == null || publishRatings) {
+                reputationWorker(inbox, directory.resolve("rating-orders.txt"), hosted = publishRatings)
+            }
         }.start(wait = true)
     }
 }
@@ -139,6 +162,7 @@ internal fun startRemoteRegtest(inboxes: RemoteInboxes) {
             escrowRoutes("remote-inboxes-regtest")
             nostrWorkers(inbox, remote = inboxes)
             fundingWorker(inbox, core)
+            if (publishRatings) reputationWorker(inbox, directory.resolve("rating-orders.txt"), hosted = true)
             regtestRoutes(inbox, core)
         }.start(wait = true)
     }
@@ -175,7 +199,7 @@ private fun runBot(directory: Path, network: Boolean, local: Boolean) {
         escrowRoutes("$mode-regtest")
         if (network) nostrWorkers(inbox) else operatorRelay(inbox)
         fundingWorker(inbox, core)
-        if (local) reputationWorker(inbox, directory.resolve("rating-orders.txt"))
+        if (local) reputationWorker(inbox, directory.resolve("rating-orders.txt"), hosted = publishRatings)
         if (local && !inbox.encryptedStorage) orderSnapshotWorker(inbox, directory)
         regtestRoutes(if (local) inbox else null, core)
     }.start(wait = true)

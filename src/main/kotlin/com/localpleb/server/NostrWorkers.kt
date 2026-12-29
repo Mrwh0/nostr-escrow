@@ -154,7 +154,7 @@ internal class NostrOperator(
         }
         val filter = Filter(kinds = listOf(1059), p = listOf(inbox.operator), limit = 200)
         coroutineScope {
-            // Preserve replay-before-live order per chain without blocking Core on explorer lookups.
+            // Preserve replay-before-live order per chain without blocking Regtest on Testnet3 RPC.
             val queues = mailboxes.map { mailbox ->
                 val queue = Channel<NostrEnvelope>(HISTORY_SIZE)
                 launch(Dispatchers.IO) {

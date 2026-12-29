@@ -55,7 +55,7 @@ import kotlin.time.Clock
 
 /** Same participants, listing and amounts. Only authenticated order references distinguish these trades. */
 internal class SettlementBatch(
-    private val core: RegtestMonitor, socket: Path, private val miner: String,
+    private val core: RegtestMonitor, private val socket: Path, private val miner: String,
     private val operator: PrivateKey, private val buyer: PrivateKey, private val seller: PrivateKey,
     private val command: (Array<out String>) -> String
 ) {
@@ -64,13 +64,11 @@ internal class SettlementBatch(
     private val listing = EventFactory.createSignedEvent(seller.pub(), 30018,
         """{"id":"batch","stall_id":"batch","name":"Tea","currency":"SAT","price":100000}"""
     ) { signHashSchnorr(it, seller) }
-    private val catalog = RehearsalCatalog(buyer.pub(), seller.pub(), operator.pub(), listOf(listing))
     private val approvals = socket.resolve("rating-orders.txt")
-    private val open = {
+    private fun open(automatic: Boolean = false) =
         OperatorInbox(operator, socket.resolve("unused.json"), network = true, localAgents = true,
-            settlement = core::settle, lookup = core::receipt, catalog = catalog,
-            encrypted = EncryptedOrders(socket, socket.resolve(".env")))
-    }
+            settlement = core::settle, lookup = core::receipt, admission = Marketplace(operator.pub()),
+            encrypted = EncryptedOrders(socket, socket.resolve(".env")), automaticRatings = automatic)
     private val journal = object : NonceJournal {
         val seeds = ConcurrentHashMap<String, ByteArray>()
         override suspend fun insert(binding: String, seed: ByteArray) {
@@ -96,8 +94,11 @@ internal class SettlementBatch(
             val draft = OrderRequest.create(buyer.pub(), operator.pub(), listing, true)
             journal.initiate(draft, asyncV6 = true).also { assertEquals(draft.orderId, it.orderId) }
         }
-        var bot = open()
+        open().submit(buyer, listOf(orders.first().rumor))
+        var bot = open(automatic = true)
         bot.submit(buyer, orders.map { it.rumor })
+        val automaticIds = orders.drop(1).map { it.orderId }.toSet()
+        assertEquals(automaticIds, bot.enrolledOrders())
         assertEquals(4, bot.csvOrders().size)
         assertEquals(12, bot.outbox().size)
         assertEquals(4, orders.map { it.readReply(bot.latest(it)).mediatorPubnonce }.toSet().size)
@@ -134,6 +135,13 @@ internal class SettlementBatch(
         bot.refresh(core)
         val transport = NostrRelayRepositoryImpl(NostrDataSource(HttpClient(CIO) { install(WebSockets) }))
         val ids = orders.map { it.orderId }
+        val noList = approvals.resolveSibling("absent.txt")
+        fun automaticSnapshot() = open(automatic = true).run {
+            assertNull(approvedRatings(null, noList))
+            refresh(core)
+            checkNotNull(approvedRatings(null, noList)).keys
+        }
+        assertEquals(setOf(ids[1]), automaticSnapshot())
         fun approve(selected: List<String>, permissions: String = "rw-------") {
             val temp = Files.createTempFile(approvals.parent, "approval", ".tmp")
             Files.write(temp, selected)
@@ -192,12 +200,14 @@ internal class SettlementBatch(
             bot.refresh(core)
             verify(4)
             worker.cancelAndJoin()
+            assertEquals(automaticIds, automaticSnapshot())
             rpc("invalidateblock", block)
             bot = open()
             bot.reconcile(core)
             bot.refresh(core)
             worker = start()
             verify(2)
+            assertEquals(setOf(ids[1]), automaticSnapshot())
             rpc("reconsiderblock", block)
             bot.refresh(core)
             verify(4)
@@ -214,6 +224,22 @@ internal class SettlementBatch(
             worker = start()
             withTimeout(10_000) { repeat(2) { ticks.receive() } }
             assertEquals(limited, page().map { it.id }.toSet())
+            worker.cancelAndJoin()
+            bot = open(automatic = true)
+            bot.refresh(core)
+            assertFails { bot.approvedRatings(null, approvals) }
+            assertFails { bot.approvedRatings(ids.first(), noList) }
+            worker = checkNotNull(reputationWorker(bot, noList, relay.port, null, false) {
+                ticks.trySend(Unit)
+                delay(100)
+            })
+            withTimeout(10_000) {
+                val expected = listOf(buyer.pub(), seller.pub()).associateWith { Reputation(3) }
+                do {
+                    ticks.receive()
+                    val scores = latestAssertions(page(), operator.pub(), Clock.System.now().epochSeconds)
+                } while (scores.mapValues { it.value.score } != expected)
+            }
         } finally {
             worker.cancelAndJoin()
             transport.close()

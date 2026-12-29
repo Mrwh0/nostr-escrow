@@ -38,7 +38,7 @@ internal fun NostrEnvelope.boundOrder(orders: Map<String, OrderRequest>): OrderR
 }
 
 internal fun NostrEnvelope.contextKey(
-    chain: BitcoinNetwork, orders: Map<String, OrderRequest>, catalog: RehearsalCatalog?
+    chain: BitcoinNetwork, orders: Map<String, OrderRequest>, admission: OrderAdmission
 ): TradeContext? {
     if (kind != CHAT_MESSAGE || content.isBlank() || content.length > 2000 ||
         tags.size !in tradeTags.size..customerTags.size || tags.any { it.size != 2 }) return null
@@ -50,11 +50,11 @@ internal fun NostrEnvelope.contextKey(
             if (parts.size != 3 || parts[0] !in setOf("v1", "v2") || parts[1] != chain.id || !reference.matches(parts[2])) return null
             val token = parts[2]
             val listing = tags[3][1]
-            if (catalog == null || participants.last() != catalog.operator || pubkey !in participants.take(2) ||
+            if (participants.last() != admission.operator || pubkey !in participants.take(2) ||
                 !participants.all(reference::matches) || !reference.matches(listing) ||
                 tags[5][1].length > 120 || tags[6][1].toLongOrNull() == null) return null
             val thread = TradeContext(participants, listing, token, chain)
-            thread.takeIf { catalog.acceptsChat(it, createdAt) || orders.values.any { order -> order.contextKey() == it } }
+            thread.takeIf { admission.acceptsChat(it, createdAt) || orders.values.any { order -> order.contextKey() == it } }
         }
         orderTags, customerTags -> {
             if (content.startsWith("/evidence ") || content == "/help") return null

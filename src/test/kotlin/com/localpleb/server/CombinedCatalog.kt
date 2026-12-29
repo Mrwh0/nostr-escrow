@@ -17,6 +17,7 @@ import com.localpleb.shared.nostr.NostrDataSource
 import com.localpleb.shared.nostr.models.EoseMessage
 import com.localpleb.shared.nostr.models.Filter
 import com.localpleb.shared.nostr.models.NostrEnvelope
+import com.localpleb.shared.nostr.models.PublicationResult
 import com.localpleb.shared.nostr.nip17.handleKind1059EventFull
 import com.localpleb.shared.nostr.nip17.wrapMessage
 import io.ktor.client.HttpClient
@@ -39,6 +40,7 @@ import java.nio.file.attribute.PosixFilePermissions
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -64,16 +66,7 @@ internal class CombinedCatalog(
     private val regOrder = runBlocking { journal.initiate(unlisted, true) }
     private val catalog = pinned.copy(genericRegtestSince = regOrder.rumor.createdAt)
     private val testOrder = runBlocking { journal.initiate(draft.draftFor(BitcoinNetwork.TESTNET3), true) }
-    private val explorer = TestnetMonitor { path, body ->
-        check(body == null)
-        when (path) {
-            "/block-height/0" -> BitcoinNetwork.TESTNET3.genesis
-            "/blocks/tip/height" -> "100"
-            "/block-height/100", "/blocks/tip/hash" -> "ab".repeat(32)
-            "/address/${testOrder.contract().address}/utxo" -> "[]"
-            else -> error("Unexpected Testnet3 query: $path")
-        }
-    }
+    private val explorer = TestnetMonitor(WatchFixture(testOrder.contract().scriptPubKey))
 
     private fun mailbox(chain: BitcoinNetwork, key: PrivateKey, run: (Path) -> Unit) {
         val home = Files.createTempDirectory("combined-")
@@ -99,25 +92,33 @@ internal class CombinedCatalog(
         }
     }
 
-    fun exercise(nak: String) = mailbox(BitcoinNetwork.REGTEST, operator) { reg ->
+    fun exercise(nak: String, hosted: Boolean = false) = mailbox(BitcoinNetwork.REGTEST, operator) { reg ->
+        val rehearsal = if (hosted) null else catalog
         assertFailsWith<IllegalArgumentException> {
-            withCatalogBot(reg, reg, catalog, core, explorer) { _, _ -> error("Shared home accepted") }
+            withCombinedBot(reg, reg, rehearsal, core, explorer) { _, _ -> error("Shared home accepted") }
         }
         mailbox(BitcoinNetwork.TESTNET3, seller) { wrong ->
             val offline = TestnetMonitor { _, _ -> error("Queried before checking the second identity") }
             assertFailsWith<IllegalArgumentException> {
-                withCatalogBot(reg, wrong, catalog, core, offline) { _, _ -> error("Wrong operator accepted") }
+                withCombinedBot(reg, wrong, rehearsal, core, offline) { _, _ -> error("Wrong operator accepted") }
             }
         }
         mailbox(BitcoinNetwork.TESTNET3, operator) { test ->
             val wrongChain = TestnetMonitor { _, _ -> BitcoinNetwork.TESTNET4.genesis }
             assertFailsWith<IllegalStateException> {
-                withCatalogBot(reg, test, catalog, core, wrongChain) { _, _ ->
+                withCombinedBot(reg, test, rehearsal, core, wrongChain) { _, _ ->
                     throw AssertionError("Started on the wrong network")
                 }
             }
-            withCatalogBot(reg, test, catalog, core, explorer) { local, publicTest ->
-                val wrong = runBlocking { journal.initiate(unlisted.draftFor(BitcoinNetwork.TESTNET3), true) }
+            withCombinedBot(reg, test, rehearsal, core, explorer) { local, publicTest ->
+                for (inbox in listOf(local, publicTest)) {
+                    assertNotNull(inbox.inboxReadSigner(HOSTED_INBOX, operator.pub()))
+                    assertNull(inbox.inboxReadSigner("$HOSTED_INBOX/", operator.pub()))
+                    assertNull(inbox.inboxReadSigner(HOSTED_INBOX, seller.pub()))
+                }
+                val wrong = if (hosted) regOrder else runBlocking {
+                    journal.initiate(unlisted.draftFor(BitcoinNetwork.TESTNET3), true)
+                }
                 assertFailsWith<IllegalArgumentException> {
                     publicTest.accept(wrapMessage(buyer, wrong.rumor, operator.pub()))
                 }
@@ -134,30 +135,68 @@ internal class CombinedCatalog(
                     """.trimIndent(), directory.resolve("operator.lock").toString()).start()
                     assertEquals(0, probe.waitFor(), "Expected exclusive maintenance lock on $directory")
                 }
-                PrivateV6Relay(nak).use { exchange(local, publicTest, it) }
+                PrivateV6Relay(nak).use { exchange(local, publicTest, it, hosted) }
                 checkOrders(local, publicTest)
+                val mode = if (hosted) "remote-inboxes-marketplace" else "local-catalog"
                 testApplication {
                     application {
-                        escrowRoutes("local-catalog")
+                        escrowRoutes(mode)
                         regtestRoutes(local, core)
                     }
-                    assertEquals("""{"networks":["regtest","testnet3"],"mode":"local-catalog"}""",
+                    assertEquals("""{"networks":["regtest","testnet3"],"mode":"$mode"}""",
                         client.get("/health").bodyAsText())
                     fun quote(order: OrderRequest) = "/v1/regtest/${order.orderId}/100000/quote"
                     assertEquals(HttpStatusCode.OK, client.get(quote(regOrder)).status)
                     assertEquals(HttpStatusCode.NotFound, client.get(quote(testOrder)).status)
                 }
             }
-            withCatalogBot(reg, test, pinned, core, explorer) { local, publicTest ->
+            withCombinedBot(reg, test, if (hosted) null else pinned, core, explorer) { local, publicTest ->
                 checkOrders(local, publicTest)
                 local.refresh(core)
                 val approvals = reg.resolve("regtest-bot/rating-orders.txt")
                 assertEquals(emptyMap(), local.approvedRatings(regOrder.orderId, approvals))
                 assertFailsWith<IllegalArgumentException> { local.approvedRatings(testOrder.orderId, approvals) }
                 assertTrue(local.canPublishRatings)
-                assertFalse(publicTest.canPublishRatings)
+                assertTrue(publicTest.canPublishRatings)
+                val both = "${regOrder.orderId},${testOrder.orderId}"
+                assertNull(local.approvedRatings(both, approvals, publicTest))
+                publicTest.refresh(explorer)
+                assertEquals(emptyMap(), local.approvedRatings(both, approvals, publicTest))
             }
-            checkAdmissionLimits(reg, test)
+            if (hosted) checkMarketplace(reg, test) else checkAdmissionLimits(reg, test)
+        }
+    }
+
+    private fun checkMarketplace(reg: Path, test: Path) {
+        val newcomer = generateRandomKeyPair().first
+        val product = EventFactory.createSignedEvent(newcomer.pub(), 30018,
+            """{"id":"new","stall_id":"other","name":"A new product","currency":"SAT","price":15000,"localpleb_direction":"BUY_WITH_BTC"}"""
+        ) { signHashSchnorr(it, newcomer) }
+        val fresh = listOf(BitcoinNetwork.REGTEST, BitcoinNetwork.TESTNET3).map {
+            val offer = OrderRequest.create(newcomer.pub(), operator.pub(), product, true, otherSeller.pub())
+            runBlocking { journal.initiate(offer.draftFor(it), true) }
+        }
+        val history = fresh.map { wrapMessage(newcomer, it.rumor, operator.pub()) }
+        // Each signed contract needs its own watch-only address on the simulated node.
+        val scripts = listOf(testOrder, fresh.last()).associate { it.contract().address to it.contract().scriptPubKey }
+        val monitor = TestnetMonitor { method, args ->
+            val script = if (method == "getaddressinfo") scripts.getValue(args.first()) else ""
+            WatchFixture(script).call(method, *args)
+        }
+        repeat(2) { restart ->
+            withCombinedBot(reg, test, null, core, monitor) { local, publicTest ->
+                for ((inbox, order) in listOf(local, publicTest).zip(fresh)) {
+                    val pending = inbox.outbox()
+                    inbox.replayHistory(history + history)
+                    assertEquals(order.initEventId, inbox.findOrder(order.orderId)?.initEventId)
+                    assertEquals(2, inbox.csvOrders().size)
+                    if (restart > 0) assertEquals(pending, inbox.outbox())
+                    val copy = inbox.outbox().single { it.tags.single()[1] == newcomer.pub() }
+                    val reply = order.readReply(assertNotNull(handleKind1059EventFull(copy, newcomer)))
+                    assertEquals(order.contract().address, reply.quote.address)
+                    assertEquals(15000L, reply.quote.amountSat)
+                }
+            }
         }
     }
 
@@ -169,13 +208,13 @@ internal class CombinedCatalog(
         }
         val first = request()
         val wrap = wrapMessage(initiator, first.rumor, operator.pub())
-        withCatalogBot(reg, test, pinned, core, explorer) { local, _ ->
+        withCombinedBot(reg, test, pinned, core, explorer) { local, _ ->
             assertFailsWith<IllegalArgumentException> { local.accept(wrap) }
         }
         val refused = runBlocking {
             journal.initiate(OrderRequest.create(initiator.pub(), operator.pub(), otherListing, true), true)
         }
-        withCatalogBot(reg, test, catalog, core, explorer) { local, _ ->
+        withCombinedBot(reg, test, catalog, core, explorer) { local, _ ->
             val bad = first.rumor
             val unknownChain = EventFactory.createUnsignedEvent(initiator.pub(), bad.kind,
                 bad.content.replace("regtest", "unknown"), {
@@ -191,7 +230,7 @@ internal class CombinedCatalog(
             repeat(29) { local.accept(wrapMessage(initiator, request().rumor, operator.pub())) }
             assertEquals(30, local.csvOrders().count { it.request.initiator == initiator.pub() })
         }
-        withCatalogBot(reg, test, catalog, core, explorer) { local, _ ->
+        withCombinedBot(reg, test, catalog, core, explorer) { local, _ ->
             val previous = local.outbox()
             local.accept(wrapMessage(initiator, refused.rumor, operator.pub()))
             val notice = local.outbox().drop(previous.size).single()
@@ -203,7 +242,7 @@ internal class CombinedCatalog(
             assertFalse(OrderRequest.isUpdate(text))
             assertNull(local.findOrder(refused.orderId))
         }
-        withCatalogBot(reg, test, catalog, core, explorer) { local, _ ->
+        withCombinedBot(reg, test, catalog, core, explorer) { local, _ ->
             val previous = local.outbox()
             local.accept(wrapMessage(initiator, refused.rumor, operator.pub()))
             assertEquals(previous, local.outbox())
@@ -233,17 +272,18 @@ internal class CombinedCatalog(
         assertFailsWith<IllegalArgumentException> { routeDispute(desks + desks, "settlement ${testOrder.orderId}") }
     }
 
-    private fun exchange(local: OperatorInbox, test: OperatorInbox, server: PrivateV6Relay) = runBlocking {
+    private fun exchange(local: OperatorInbox, test: OperatorInbox, server: PrivateV6Relay, hosted: Boolean) = runBlocking {
         val saved = wrapMessage(buyer, testOrder.rumor, operator.pub())
         val live = wrapMessage(buyer, regOrder.rumor, operator.pub())
         server.seed(listOf(saved))
         val transport = NostrRelayRepositoryImpl(NostrDataSource(HttpClient(CIO) { install(WebSockets) }))
-        val endpoint = "wss://inbox.example"
+        val endpoint = if (hosted) HOSTED_INBOX else "wss://inbox.example"
         val ready = CompletableDeferred<Unit>()
         var subscriptions = 0
         // Only discovery is synthetic. All history, live messages and replies use the temporary relay.
         val relay = object : NostrRelayRepository by transport {
             override suspend fun fetchPage(relay: String, filter: Filter): List<NostrEnvelope> {
+                assertEquals(endpoint, relay)
                 val key = if (filter.authors == listOf(operator.pub())) operator else buyer
                 return listOf(EventFactory.createSignedEvent(key.pub(), 10050, "", { raw("relay", endpoint) }) {
                     signHashSchnorr(it, key)
@@ -251,20 +291,28 @@ internal class CombinedCatalog(
             }
             override suspend fun fetchEventsTillEose(
                 relayUrls: List<String>, filters: List<Filter>, timeoutMs: Long, frameTimeoutMs: Long?
-            ) = transport.fetchEventsTillEose(listOf(server.url), filters, timeoutMs, frameTimeoutMs)
+            ) = transport.fetchEventsTillEose(listOf(server.url), filters, timeoutMs, frameTimeoutMs).also {
+                assertFalse(hosted, "Hosted history must use the authenticated subscription path")
+            }
 
             override suspend fun subscribeToEvents(relayUrls: List<String>, filters: List<Filter>) =
-                transport.subscribeToEvents(listOf(server.url), filters).onEach {
+                transport.subscribeToEvents(listOf(server.url), filters).also {
+                    assertEquals(listOf(endpoint), relayUrls)
+                    assertEquals(listOf(operator.pub()), filters.single().p)
+                }.onEach {
                     if (it is EoseMessage) {
                         subscriptions++
-                        ready.complete(Unit)
+                        if (!hosted || subscriptions == 2) ready.complete(Unit)
                     }
                 }
 
-            override suspend fun publishEventWithStatus(relayUrls: List<String>, event: NostrEnvelope, timeoutMs: Long) =
-                mapOf(endpoint to transport.publishEventWithStatus(listOf(server.url), event, timeoutMs).getValue(server.url))
+            override suspend fun publishEventWithStatus(relayUrls: List<String>, event: NostrEnvelope, timeoutMs: Long):
+                Map<String, PublicationResult> {
+                assertEquals(listOf(endpoint), relayUrls)
+                return mapOf(endpoint to transport.publishEventWithStatus(listOf(server.url), event, timeoutMs).getValue(server.url))
+            }
         }
-        val bot = NostrOperator(local, relay, listOf(endpoint), test)
+        val bot = NostrOperator(local, relay, listOf(endpoint), test, if (hosted) RemoteInboxes.hosted() else null)
         val listener = launch { bot.listen() }
         try {
             withTimeout(20_000) {
@@ -281,7 +329,7 @@ internal class CombinedCatalog(
                     assertEquals(if (order === testOrder) BitcoinNetwork.TESTNET3.genesis else null, reply.genesis)
                     assertEquals(order.contract().address, reply.quote.address)
                 }
-                assertEquals(1, subscriptions)
+                assertEquals(if (hosted) 2 else 1, subscriptions)
             }
         } finally {
             listener.cancelAndJoin()

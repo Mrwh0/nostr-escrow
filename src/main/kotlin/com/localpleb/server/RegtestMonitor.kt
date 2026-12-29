@@ -44,9 +44,10 @@ internal enum class V6Observation { NOT_SEEN, UNCONFIRMED, FUNDED, SPEND_PENDING
 internal interface SettlementMonitor {
     val chain: BitcoinNetwork
     fun fundingCursor(): Pair<String, String>
+    fun watch(order: OrderRequest) = Unit
     fun receipt(contract: RegtestEscrow, amount: Long): RegtestReceipt?
-    fun inspectRelease(release: SignedRelease, coin: RegtestReceipt): ReleaseObservation
-    fun settle(release: SignedRelease, coin: RegtestReceipt): Int
+    fun inspectRelease(order: OrderRequest, release: SignedRelease, coin: RegtestReceipt): ReleaseObservation
+    fun settle(order: OrderRequest, release: SignedRelease, coin: RegtestReceipt): Int
     fun traderSettlements(deposits: Map<String, Pair<OrderRequest, RegtestReceipt>>): Map<String, TraderSettlement>
     fun inspectTraderSpend(order: OrderRequest, receipt: RegtestReceipt, height: Int, txid: String): String
 }
@@ -94,8 +95,8 @@ internal class RegtestMonitor(private val cli: Path, private val directory: Path
     }
 
     // Only a locally verified, durable signed release reaches this point. Never invoke wallet signing RPCs.
-    override fun settle(release: SignedRelease, coin: RegtestReceipt): Int {
-        return when (val observed = inspectRelease(release, coin)) {
+    override fun settle(order: OrderRequest, release: SignedRelease, coin: RegtestReceipt): Int {
+        return when (val observed = inspectRelease(order, release, coin)) {
             is ReleaseObservation.Seen -> observed.depth
             is ReleaseObservation.Unspent -> {
                 check(observed.eligible)
@@ -106,7 +107,8 @@ internal class RegtestMonitor(private val cli: Path, private val directory: Path
         }
     }
 
-    override fun inspectRelease(release: SignedRelease, coin: RegtestReceipt): ReleaseObservation {
+    override fun inspectRelease(order: OrderRequest, release: SignedRelease, coin: RegtestReceipt): ReleaseObservation {
+        require(order.network == chain && release.orderId == order.orderId)
         checkNetwork()
         val output = optionalRpc("gettxout", release.txid, "0", "true")
         if (output != null) return ReleaseObservation.Seen(output.getValue("confirmations").jsonPrimitive.int)

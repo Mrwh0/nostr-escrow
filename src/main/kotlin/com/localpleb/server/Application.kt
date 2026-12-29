@@ -29,8 +29,11 @@ private const val PORT = 8787
 
 fun main(args: Array<String>) {
     if (args.contentEquals(arrayOf("--check-testnet3"))) {
+        val (tip, height) = TestnetMonitor().nodeTip()
+        println("Bitcoin Core Testnet3 height=$height tip=$tip")
+    } else if (args.contentEquals(arrayOf("--check-testnet3-wallet"))) {
         val (tip, height) = TestnetMonitor().fundingCursor()
-        println("Blockstream Testnet3 height=$height tip=$tip")
+        println("Bitcoin Core Testnet3 watch-only wallet=$WATCH_WALLET height=$height tip=$tip")
     } else if (args.size == 2 && args[0] == "--regtest-operator-id") {
         val key = readIdentity(Path.of(args[1]))
         try {
@@ -66,12 +69,18 @@ fun main(args: Array<String>) {
         dispatchRegtestV6(Path.of(args[1]), args[2].toInt(), discover = true)
     } else if (args.contentEquals(arrayOf("--catalog-bot", "--local-relay"))) {
         useLocalTestRelay()
-        startCatalogBot()
+        startCombinedBot()
     } else if (args.contentEquals(arrayOf("--testnet3-bot", "--local-relay"))) {
         useLocalTestRelay()
         startTestnet3Bot()
-    } else if (args.contentEquals(arrayOf("--regtest-bot", "--localpleb-inbox", "--auth-reads"))) {
-        startRemoteRegtest(RemoteInboxes.hosted())
+    } else if (args.size == 3 && args[1] == "--localpleb-inbox" && args[2] == "--auth-reads") {
+        val hosted = RemoteInboxes.hosted()
+        when (args[0]) {
+            "--regtest-bot" -> startRemoteRegtest(hosted)
+            "--testnet3-bot" -> startTestnet3Bot(hosted)
+            "--marketplace-bot", "--catalog-bot" -> startCombinedBot(hosted)
+            else -> error("Unknown hosted worker")
+        }
     } else if (args.contentEquals(arrayOf("--regtest-bot", "--remote-inboxes"))) {
         startRemoteRegtest(RemoteInboxes.parse(requireNotNull(System.getenv("LOCALPLEB_REMOTE_INBOXES"))))
     } else if (args.contentEquals(arrayOf("--regtest-bot", "--local-relay"))) {
@@ -99,7 +108,8 @@ internal fun Application.escrowRoutes(mode: String = "preview-only") {
     val logger = log
     routing {
         get("/health") {
-            val status = if (mode == "local-catalog") """{"networks":["regtest","testnet3"],"mode":"$mode"}"""
+            val status = if (mode == "local-catalog" || mode == "remote-inboxes-marketplace")
+                """{"networks":["regtest","testnet3"],"mode":"$mode"}"""
                 else """{"network":"regtest","mode":"$mode"}"""
             call.respondText(status, ContentType.Application.Json)
         }

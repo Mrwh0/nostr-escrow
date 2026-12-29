@@ -2,12 +2,18 @@ package com.localpleb.server
 
 import com.localpleb.shared.crypto.SecureSigner
 import com.localpleb.shared.data.repository.NostrRelayRepositoryImpl
+import com.localpleb.shared.data.repository.remoteRelay
 import com.localpleb.shared.domain.repository.NostrRelayRepository
+import com.localpleb.shared.nostr.Assertion
 import com.localpleb.shared.nostr.NostrDataSource
+import com.localpleb.shared.nostr.PAGE_LIMIT
 import com.localpleb.shared.nostr.REPUTATION_KIND
 import com.localpleb.shared.nostr.REPUTATION_LIFETIME
 import com.localpleb.shared.nostr.Reputation
 import com.localpleb.shared.nostr.latestAssertions
+import com.localpleb.shared.nostr.models.ClosedMessage
+import com.localpleb.shared.nostr.models.EoseMessage
+import com.localpleb.shared.nostr.models.EventMessage
 import com.localpleb.shared.nostr.models.Filter
 import com.localpleb.shared.nostr.models.NostrEnvelope
 import io.ktor.client.HttpClient
@@ -18,16 +24,20 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.slf4j.LoggerFactory
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
 import kotlin.time.Clock
+import kotlin.time.TimeSource
 
 internal data class RatedSettlement(
+    val mediator: String,
     val initiator: String, val counterparty: String, val mediated: Boolean, val refund: Boolean, val outpoint: String,
     val agreedRefund: Boolean = false
 )
@@ -54,50 +64,144 @@ internal fun aggregate(confirmed: Map<String, RatedSettlement>): Map<String, Rep
 }
 
 private const val BATCH_MS = 60_000L
+private const val DENSE_LIMIT = 600 // Public strfry's maximum per filter, not a total subject limit.
+private const val MARKET_WRITE_MS = 210L // The hosted relay refills five author tokens per second.
+private const val LOCAL_WRITE_MS = 1_000L / PAGE_LIMIT + 1
 
-internal class ReputationPublisher(
-    private val signer: SecureSigner, private val relay: NostrRelayRepository, port: Int = 7777
+internal class ReputationPublisher private constructor(
+    private val signer: SecureSigner, private val relay: NostrRelayRepository,
+    private val markets: List<String>
 ) {
-    private val endpoint = "ws://127.0.0.1:$port"
-    private val pending = mutableMapOf<String, NostrEnvelope>()
+    constructor(signer: SecureSigner, relay: NostrRelayRepository, port: Int = 7777) :
+        this(signer, relay, listOf("ws://127.0.0.1:$port")) {
+        require(port in 1..65535)
+    }
+
+    companion object {
+        fun hosted(signer: SecureSigner, relay: NostrRelayRepository, markets: List<String>): ReputationPublisher {
+            require(markets.size in 1..10 && markets.distinct().size == markets.size)
+            require(markets.all { remoteRelay(it) == it && '/' !in it.substringAfter("://") })
+            return ReputationPublisher(signer, relay, markets.toList())
+        }
+    }
+
+    private val pending = mutableMapOf<String, Assertion>()
+
+    // A full RelayPage stops at its cap, even without EOSE. Never skip the rest of a tied second.
+    private suspend fun denseSecond(market: String, filter: Filter, second: Long): List<NostrEnvelope>? {
+        val events = mutableListOf<NostrEnvelope>()
+        // Use only until: relays disagree on inclusive since, and LEP caps since-based live bursts.
+        val expanded = filter.copy(until = second, limit = DENSE_LIMIT)
+        val end = withTimeoutOrNull(10_000) {
+            relay.subscribeToEvents(listOf(market), listOf(expanded)).firstOrNull { message ->
+                when (message) {
+                    is EventMessage -> {
+                        val event = message.event
+                        if (message.relayUrl != market || event.kind != REPUTATION_KIND ||
+                            event.pubkey != signer.pubKeyHex || event.createdAt !in 1..second
+                        ) return@firstOrNull true
+                        events.add(event)
+                        events.size > DENSE_LIMIT
+                    }
+                    is ClosedMessage, is EoseMessage -> true
+                    else -> false
+                }
+            }
+        }
+        if (end !is EoseMessage || end.relayUrl != market) return null
+        return events.filter { it.createdAt == second }.takeIf { it.size < DENSE_LIMIT }
+    }
+
+    private suspend fun read(market: String, now: Long): Map<String, Assertion>? {
+        val filter = Filter(kinds = listOf(REPUTATION_KIND), authors = listOf(signer.pubKeyHex), limit = PAGE_LIMIT)
+        val scores = mutableMapOf<String, Assertion>()
+        var boundary = emptySet<String>()
+        var until: Long? = null
+        while (true) {
+            val page = relay.fetchPage(market, filter.copy(until = until)) ?: return null
+            if (page.any { it.createdAt !in 1..(until ?: Long.MAX_VALUE) }) return null
+            val full = page.size == PAGE_LIMIT
+            val oldest = page.minOfOrNull { it.createdAt } ?: 0L
+            val tied = full && page.all { it.createdAt == oldest }
+            val rows = if (tied) denseSecond(market, filter, oldest) ?: return null else page
+            val ids = rows.mapTo(mutableSetOf()) { it.id }
+            if (!ids.containsAll(boundary) || tied && page.any { it.id !in ids }) return null
+
+            // Defer an incomplete boundary second. Verify each complete second just once, newest first.
+            val complete = if (full && !tied) rows.filter { it.createdAt > oldest } else rows
+            val eligible = complete.filter { event ->
+                event.tags.all { it.size == 2 && it.first() in ratingTags } &&
+                    event.tags.none { it.first() == "d" && it.last() == signer.pubKeyHex }
+            }
+            latestAssertions(eligible, signer.pubKeyHex, now).forEach { (key, value) ->
+                scores.putIfAbsent(key, value)
+            }
+            if (!full) break
+            if (tied) {
+                if (oldest == 1L) break
+                until = oldest - 1
+                boundary = emptySet()
+            } else {
+                until = oldest
+                boundary = page.filter { it.createdAt == oldest }.mapTo(mutableSetOf()) { it.id }
+            }
+        }
+        return scores
+    }
 
     suspend fun sync(orders: Map<String, RatedSettlement>, now: Long): Boolean {
+        require(orders.values.all {
+            it.mediator == signer.pubKeyHex &&
+                it.initiator != signer.pubKeyHex && it.counterparty != signer.pubKeyHex &&
+                orderId.matches(it.initiator) && orderId.matches(it.counterparty)
+        })
         val totals = aggregate(orders)
-        require(orders.values.none { signer.pubKeyHex == it.initiator || signer.pubKeyHex == it.counterparty })
-        // Each approved pilot is bounded to 32 orders (at most 64 subjects).
-        val filter = Filter(kinds = listOf(REPUTATION_KIND), authors = listOf(signer.pubKeyHex), limit = 100)
-        val page = relay.fetchPage(endpoint, filter) ?: return false
-        if (page.size >= 100) return false
+        val pages = markets.associateWith { market ->
+            withTimeoutOrNull(BATCH_MS) { read(market, now) } ?: return false
+        }
+        val subjects = pages.values.flatMap { it.keys }.toSet() + totals.keys
         var complete = true
-        val previous = latestAssertions(page, signer.pubKeyHex, now)
-        pending.keys.retainAll(previous.keys + totals.keys)
-        for (subject in previous.keys + totals.keys) {
+        pending.keys.retainAll(subjects)
+        val started = TimeSource.Monotonic.markNow()
+        val interval = if (markets.any { it.startsWith("wss://") }) MARKET_WRITE_MS else LOCAL_WRITE_MS
+        var wrote = false
+        for (subject in subjects) {
             val score = totals[subject] ?: Reputation()
-            val old = previous[subject]
-            if (old != null && old.score == score && now - old.event.createdAt < REPUTATION_LIFETIME / 2) {
-                pending.remove(subject)
-                continue
+            val copies = pages.values.mapNotNull { it[subject] } + listOfNotNull(pending[subject])
+            val latest = copies.minWithOrNull(compareByDescending<Assertion> { it.event.createdAt }.thenBy { it.event.id })
+            val current = latest?.takeIf {
+                it.score == score && now - it.event.createdAt in 0 until REPUTATION_LIFETIME / 2
             }
-            if (old != null && old.event.createdAt >= now) {
+            if (current == null && latest != null && latest.event.createdAt >= now) {
                 complete = false
                 continue
             }
-            val event = pending[subject]?.takeIf {
-                now - it.createdAt < REPUTATION_LIFETIME / 2 && it.createdAt > (old?.event?.createdAt ?: 0) &&
-                    latestAssertions(listOf(it), signer.pubKeyHex, now)[subject]?.score == score
-            } ?: score.sign(subject, now, signer).also { pending[subject] = it }
-            if (relay.publishEvent(listOf(endpoint), event)[endpoint] == true) pending.remove(subject)
-            else complete = false
+            if (current != null && pages.values.all { it[subject]?.event?.id == current.event.id }) {
+                pending.remove(subject)
+                continue
+            }
+            // Pace only writes, not unchanged subjects. Give long batches real, non-future timestamps.
+            if (wrote) delay(interval)
+            wrote = true
+            val next = current ?: Assertion(subject, score, score.sign(subject, now + started.elapsedNow().inWholeSeconds, signer))
+            val missing = markets.filter { pages.getValue(it)[subject]?.event?.id != next.event.id }
+            pending[subject] = next
+            val delivered = relay.publishEvent(missing, next.event.copy(relayUrl = null))
+            if (missing.any { delivered[it] != true }) {
+                complete = false
+                continue
+            }
+            pending.remove(subject)
         }
         return complete
     }
 }
 
 private val orderId = Regex("[0-9a-f]{64}")
+private val ratingTags = setOf("d", "rank", "localpleb_policy", "localpleb_positive", "localpleb_negative", "localpleb_trades")
 private const val MAX_APPROVALS = 32
 
-/** Missing approvals or an incomplete chain refresh must not retract the last published scores. */
-internal fun OperatorInbox.approvedRatings(configured: String?, file: Path): Map<String, RatedSettlement>? {
+private fun manualApprovals(configured: String?, file: Path): Set<String>? {
     val ids = if (configured != null) configured.split(',') else {
         if (Files.notExists(file, NOFOLLOW_LINKS)) return null
         require(Files.isRegularFile(file, NOFOLLOW_LINKS))
@@ -109,17 +213,40 @@ internal fun OperatorInbox.approvedRatings(configured: String?, file: Path): Map
     }
     val approved = ids.toSet()
     require(ids.size in 1..MAX_APPROVALS && approved.size == ids.size)
-    require(approved.all { orderId.matches(it) && findOrder(it) != null })
-    return settlements?.filterKeys(approved::contains)
+    return approved
+}
+
+/** Missing approvals or an incomplete chain refresh must not retract the last published scores. */
+internal fun OperatorInbox.approvedRatings(
+    configured: String?, file: Path, second: OperatorInbox? = null
+): Map<String, RatedSettlement>? {
+    val sources = listOfNotNull(this, second)
+    require(sources.all { it.operator == operator && it.automaticRatings == automaticRatings })
+    val approved = if (automaticRatings) {
+        require(configured == null && Files.notExists(file, NOFOLLOW_LINKS))
+        sources.flatMapTo(mutableSetOf()) { it.enrolledOrders() }.ifEmpty { return null }
+    } else manualApprovals(configured, file) ?: return null
+    // Resolve every approval exactly once. A partial refresh must not erase the other mailbox's history.
+    val selected = approved.groupBy { id ->
+        require(orderId.matches(id))
+        requireNotNull(sources.singleOrNull { it.findOrder(id) != null })
+    }
+    val confirmed = mutableMapOf<String, RatedSettlement>()
+    for ((source, keys) in selected) {
+        val snapshot = source.settlements ?: return null
+        for (id in keys) snapshot[id]?.let { confirmed[id] = it }
+    }
+    return confirmed
 }
 
 internal fun CoroutineScope.reputationWorker(
     inbox: OperatorInbox, file: Path, port: Int = 7777,
     configured: String? = System.getenv("LOCALPLEB_RATING_ORDERS"),
     separateIssuer: Boolean = System.getenv("LOCALPLEB_RATING_IDENTITY_FILE") != null,
+    second: OperatorInbox? = null, hosted: Boolean = false,
     waitForNextBatch: suspend () -> Unit = { delay(BATCH_MS) }
 ): Job? {
-    if (!inbox.canPublishRatings) return null
+    if (!inbox.canPublishRatings || second != null && (!second.canPublishRatings || second.operator != inbox.operator)) return null
     val logger = LoggerFactory.getLogger(ReputationPublisher::class.java)
     if (separateIssuer) {
         logger.warn("Ratings disabled: unset LOCALPLEB_RATING_IDENTITY_FILE to sign as the mediator")
@@ -128,23 +255,24 @@ internal fun CoroutineScope.reputationWorker(
     return launch(Dispatchers.IO) {
         val relay = NostrRelayRepositoryImpl(NostrDataSource(HttpClient(CIO) { install(WebSockets) }))
         try {
-            val publisher = inbox.ratingPublisher(relay, port)
+            val publisher = inbox.ratingPublisher(relay, port, hosted)
+            if (inbox.automaticRatings) logger.info("Automatic trader ratings enabled for newly admitted escrows")
             var active: Boolean? = null
             while (isActive) {
                 try {
-                    val approved = inbox.approvedRatings(configured, file)
+                    val approved = inbox.approvedRatings(configured, file, second)
                     if (approved != null) {
                         check(publisher.sync(approved, Clock.System.now().epochSeconds))
-                        if (active != true) logger.info("Regtest ratings synced")
+                        if (active != true) logger.info("Trader ratings synced")
                     } else if (active == true) {
-                        logger.info("Regtest ratings paused: waiting for approvals and chain verification")
+                        logger.info("Trader ratings paused: waiting for eligible orders and verified settlements")
                     }
                     active = approved != null
                 } catch (cancel: CancellationException) {
                     throw cancel
                 } catch (_: Exception) {
                     active = false
-                    logger.warn("Regtest ratings paused: check approvals and local relay; retrying next batch")
+                    logger.warn("Trader ratings paused: check approvals and marketplace; retrying next batch")
                 }
                 waitForNextBatch()
             }

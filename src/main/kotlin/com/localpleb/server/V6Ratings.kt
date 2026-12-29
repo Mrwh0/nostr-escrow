@@ -43,7 +43,8 @@ internal class RatingCandidate(
                 stack[1].length != 128 || stack[2] != plan.contract.script(path) ||
                 stack[3] != plan.contract.controlBlock(path)) return null
         }
-        return RatedSettlement(plan.terms.initiator, plan.terms.counterparty, award != null && !award.cancellation,
+        return RatedSettlement(plan.terms.mediator, plan.terms.initiator, plan.terms.counterparty,
+            award != null && !award.cancellation,
             award?.refund ?: plan.terms.refund, "${funding.txid}:${funding.vout}")
     }
 }

@@ -443,6 +443,13 @@ class KeyPathRegtestTest {
     }
 
     @Test
+    fun hostedMediatorReplaysTestnet3AndRoutesLiveRegtestSeparately() {
+        val nak = System.getenv("NAK_BIN")
+        assumeTrue(!nak.isNullOrBlank() && System.getenv("LOCALPLEB_PG_TEST") == "1")
+        withCore { core -> CombinedCatalog(core, operator, buyer, seller).exercise(requireNotNull(nak), hosted = true) }
+    }
+
+    @Test
     fun concurrentSellerLastSettlements() {
         val nak = System.getenv("NAK_BIN")
         assumeTrue(!nak.isNullOrBlank() && System.getenv("LOCALPLEB_PG_TEST") == "1")
@@ -555,7 +562,7 @@ class KeyPathRegtestTest {
         val catalog = RehearsalCatalog(order.initiator, seller.pub(), operator.pub(), listOf(listing))
         fun restart() = OperatorInbox(operator, data.resolve("unused.json"), network = true,
             localAgents = true, settlement = core::settle, lookup = core::receipt,
-            encrypted = EncryptedOrders(socket, socket.resolve(".env")), catalog = catalog)
+            encrypted = EncryptedOrders(socket, socket.resolve(".env")), admission = catalog)
         var bot = restart()
         val sent = mutableSetOf<String>()
         suspend fun update(): String {
@@ -734,10 +741,17 @@ class KeyPathRegtestTest {
         runBlocking { test(core, miner) }
     }
 
-    private fun withCore(test: (RegtestMonitor) -> Unit) {
+    internal fun withIndexedNode(test: suspend (CoreRpc, (List<String>) -> String) -> Unit) =
+        withCore(indexed = true) {
+            val client = BitcoinCli(listOf(cli.toString()) + options)
+            runBlocking { test(client) { args -> rpc(*args.toTypedArray()) } }
+        }
+
+    private fun withCore(indexed: Boolean = false, test: (RegtestMonitor) -> Unit) {
         assumeTrue(System.getenv("LOCALPLEB_CORE_TEST") == "1")
         val node = ProcessBuilder(listOf(bin.resolve("bitcoind").toString()) + options +
-            listOf("-listen=0", "-networkactive=0", "-dnsseed=0", "-fallbackfee=0.00002", "-persistmempool=0"))
+            listOf("-listen=0", "-networkactive=0", "-dnsseed=0", "-fallbackfee=0.00002", "-persistmempool=0",
+                "-txindex=${if (indexed) 1 else 0}"))
             .redirectErrorStream(true).redirectOutput(data.resolve("node.log").toFile()).start()
         try {
             rpc("getblockchaininfo")
@@ -786,7 +800,7 @@ class KeyPathRegtestTest {
         val mailbox = if (traderRefund == null) "mailbox.json" else "trader-$traderRefund.json"
         fun restart() = OperatorInbox(operator, data.resolve(mailbox), network = true,
             localAgents = true, settlement = core::settle, lookup = core::receipt,
-            encrypted = socket?.let { EncryptedOrders(it, it.resolve(".env")) }, catalog = catalog)
+            encrypted = socket?.let { EncryptedOrders(it, it.resolve(".env")) }, admission = catalog)
         var bot = restart()
         suspend fun send(key: PrivateKey, message: NostrEnvelope) {
             val wrap = wrapMessage(key, message, operator.pub())
