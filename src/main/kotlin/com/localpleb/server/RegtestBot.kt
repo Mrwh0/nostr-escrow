@@ -74,13 +74,13 @@ internal fun startCatalogBot(hosted: RemoteInboxes? = null) {
     val testCatalog = if (hosted == null) null else readCatalog("LOCALPLEB_TESTNET3_CATALOG")
     val directory = stateDirectory(regHome)
     val core = localCore(directory)
-    val explorer = TestnetMonitor()
-    withCatalogBot(regHome, testHome, catalog, core, explorer, testCatalog) { local, test ->
-        disputeConsole(listOf(local to core, test to explorer))
+    val testnet = TestnetMonitor()
+    withCatalogBot(regHome, testHome, catalog, core, testnet, testCatalog) { local, test ->
+        disputeConsole(listOf(local to core, test to testnet))
         embeddedServer(CIO, host = "127.0.0.1", port = BOT_PORT) {
             nostrWorkers(local, test, hosted)
             fundingWorker(local, core)
-            fundingWorker(test, explorer)
+            fundingWorker(test, testnet)
             if (hosted == null || publishRatings) {
                 reputationWorker(local, directory.resolve("rating-orders.txt"), second = test, hosted = publishRatings)
             }
@@ -91,7 +91,7 @@ internal fun startCatalogBot(hosted: RemoteInboxes? = null) {
 }
 
 internal fun withCatalogBot(
-    regHome: Path, testHome: Path, catalog: RehearsalCatalog, core: RegtestMonitor, explorer: TestnetMonitor,
+    regHome: Path, testHome: Path, catalog: RehearsalCatalog, core: RegtestMonitor, testCore: TestnetMonitor,
     hostedTestCatalog: RehearsalCatalog? = null,
     run: (OperatorInbox, OperatorInbox) -> Unit
 ) {
@@ -108,10 +108,10 @@ internal fun withCatalogBot(
         withOperatorLock(testnet) {
             // Authenticate both identities before any chain lookup, replay or queued delivery.
             val local = loadOperator(regtest, mode, core, regHome, catalog)
-            val test = loadOperator(testnet, mode, explorer, testHome, testCatalog)
+            val test = loadOperator(testnet, mode, testCore, testHome, testCatalog)
             core.checkNetwork()
             local.reconcile(core)
-            test.reconcile(explorer)
+            test.reconcile(testCore)
             run(local, test)
         }
     }

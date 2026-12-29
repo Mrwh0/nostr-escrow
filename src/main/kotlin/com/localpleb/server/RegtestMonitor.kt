@@ -44,6 +44,7 @@ internal enum class V6Observation { NOT_SEEN, UNCONFIRMED, FUNDED, SPEND_PENDING
 internal interface SettlementMonitor {
     val chain: BitcoinNetwork
     fun fundingCursor(): Pair<String, String>
+    fun watch(order: OrderRequest) = Unit
     fun receipt(contract: RegtestEscrow, amount: Long): RegtestReceipt?
     fun inspectRelease(release: SignedRelease, coin: RegtestReceipt): ReleaseObservation
     fun settle(release: SignedRelease, coin: RegtestReceipt): Int

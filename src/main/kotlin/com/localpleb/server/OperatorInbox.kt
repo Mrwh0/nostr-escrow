@@ -176,7 +176,8 @@ internal class OperatorInbox(
     private val recoveryOnly: Boolean = false,
     private val catalog: RehearsalCatalog? = null,
     private val chain: BitcoinNetwork = BitcoinNetwork.REGTEST,
-    val automaticRatings: Boolean = false
+    val automaticRatings: Boolean = false,
+    private val watch: (OrderRequest) -> Unit = {}
 ) {
     val operator = key.xOnlyPublicKey().value.toHexString()
     val encryptedStorage get() = encrypted != null
@@ -368,6 +369,8 @@ internal class OperatorInbox(
                 return decline(order, events, DeclineReason.CAPACITY_REACHED)
             }
         }
+        // Never issue a payable quote until Core can track this approved contract.
+        watch(order)
         val nonce = if (order.asyncV6) {
             require(catalog != null && encryptedStorage && settlement != null && lookup != null)
             runBlocking { journal.prepareMediator(order) }
@@ -757,6 +760,7 @@ internal class OperatorInbox(
         require(core.chain == chain)
         settlements = null
         checkRecovery()
+        orders.values.forEach(core::watch)
         val cursor = core.fundingCursor()
         val receipts = mutableMapOf<String, RegtestReceipt?>()
         val observations = mutableMapOf<String, ReleaseObservation>()

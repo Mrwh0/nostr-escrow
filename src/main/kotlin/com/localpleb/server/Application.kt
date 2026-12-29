@@ -29,8 +29,11 @@ private const val PORT = 8787
 
 fun main(args: Array<String>) {
     if (args.contentEquals(arrayOf("--check-testnet3"))) {
+        val (tip, height) = TestnetMonitor().nodeTip()
+        println("Bitcoin Core Testnet3 height=$height tip=$tip")
+    } else if (args.contentEquals(arrayOf("--check-testnet3-wallet"))) {
         val (tip, height) = TestnetMonitor().fundingCursor()
-        println("Blockstream Testnet3 height=$height tip=$tip")
+        println("Bitcoin Core Testnet3 watch-only wallet=$WATCH_WALLET height=$height tip=$tip")
     } else if (args.size == 2 && args[0] == "--regtest-operator-id") {
         val key = readIdentity(Path.of(args[1]))
         try {

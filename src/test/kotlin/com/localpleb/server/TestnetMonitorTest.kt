@@ -1,12 +1,16 @@
 package com.localpleb.server
 
 import com.localpleb.shared.bitcoin.BitcoinNetwork
+import com.localpleb.shared.bitcoin.outputAddress
 import com.localpleb.shared.crypto.generateRandomKeyPair
 import com.localpleb.shared.crypto.secp.PrivateKey
 import com.localpleb.shared.crypto.signHashSchnorr
 import com.localpleb.shared.escrow.EscrowPhase
+import com.localpleb.shared.escrow.FundingCoin
 import com.localpleb.shared.escrow.NonceJournal
 import com.localpleb.shared.escrow.OrderRequest
+import com.localpleb.shared.escrow.TraderFallback
+import com.localpleb.shared.escrow.V6_RECOVERY_BLOCKS
 import com.localpleb.shared.escrow.initiate
 import com.localpleb.shared.escrow.release
 import com.localpleb.shared.escrow.signFulfillment
@@ -15,14 +19,36 @@ import com.localpleb.shared.nostr.models.NostrEnvelope
 import com.localpleb.shared.nostr.nip17.handleKind1059EventFull
 import com.localpleb.shared.nostr.nip17.wrapMessage
 import fr.acinq.bitcoin.Transaction
-import kotlinx.coroutines.runBlocking
 import org.junit.Assume.assumeTrue
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
+
+internal class WatchFixture(private val script: String) : CoreRpc {
+    var tip = "ab".repeat(32)
+    var privateKeys = false
+    var syncing = false
+    var walletTip = tip
+    var indexed = 100
+
+    override fun call(method: String, vararg arguments: String): String = when (method) {
+        "getblockhash" -> if (arguments.single() == "0") BitcoinNetwork.TESTNET3.genesis else tip
+        "getbestblockhash" -> tip
+        "getblockchaininfo" -> """{"chain":"test","blocks":100,"headers":100,"bestblockhash":"$tip","initialblockdownload":false}"""
+        "getnetworkinfo" -> """{"networkactive":true,"connections":3}"""
+        "getindexinfo" -> """{"txindex":{"synced":true,"best_block_height":$indexed}}"""
+        "getwalletinfo" -> """{"walletname":"$WATCH_WALLET","descriptors":true,"private_keys_enabled":$privateKeys,
+            "external_signer":false,"scanning":$syncing,"lastprocessedblock":{"hash":"$walletTip","height":100}}"""
+        "getaddressinfo" -> """{"ismine":true,"scriptPubKey":"$script"}"""
+        "listunspent" -> "[]"
+        else -> error("Unexpected RPC $method")
+    }
+}
 
 class TestnetMonitorTest {
     private val chain = BitcoinNetwork.TESTNET3
@@ -32,12 +58,37 @@ class TestnetMonitorTest {
         val paths = mutableListOf<String>()
         val monitor = TestnetMonitor { path, _ -> paths.add(path); BitcoinNetwork.TESTNET4.genesis }
         assertFails { monitor.fundingCursor() }
-        assertEquals(listOf("/block-height/0"), paths)
+        assertEquals(listOf("getblockhash"), paths)
     }
 
     @Test
-    fun sellerLastViaEncryptedMailboxAndSimulatedExplorer() = runBlocking {
+    fun requiresSyncedIndexAndWatchOnlyWalletAtTheSameBlock() {
+        val fixture = WatchFixture("")
+        val monitor = TestnetMonitor(fixture)
+        fixture.privateKeys = true
+        assertFails { monitor.fundingCursor() }
+        fixture.privateKeys = false
+        fixture.syncing = true
+        assertFails { monitor.fundingCursor() }
+        fixture.syncing = false
+        fixture.walletTip = "ff".repeat(32)
+        assertFails { monitor.fundingCursor() }
+        fixture.walletTip = fixture.tip
+        fixture.indexed = 99
+        assertFails { monitor.fundingCursor() }
+    }
+
+    @Test
+    fun sellerLastViaEncryptedMailboxAndIndexedCore() = KeyPathRegtestTest().withIndexedNode { core, cli ->
         assumeTrue(System.getenv("LOCALPLEB_PG_TEST") == "1")
+        fun rpc(vararg args: String) = cli(args.toList())
+        fun mine(count: Int, miner: String) = rpc("generatetoaddress", count.toString(), miner)
+        assertFails { TestnetMonitor(core).nodeTip() }
+        assertFails { core.call("sendtoaddress") }
+        rpc("createwallet", "miner")
+        val miner = rpc("getnewaddress")
+        mine(101, miner)
+        rpc("createwallet", WATCH_WALLET, "true", "true")
         val socket = Files.createTempDirectory("lep-t3-")
         fun fixture(vararg args: String, network: BitcoinNetwork = chain) {
             val process = ProcessBuilder("python3", "-B", "scripts/test_encrypted_orders.py", *args)
@@ -61,26 +112,27 @@ class TestnetMonitorTest {
         val draft = OrderRequest.create(buyer.pub(), operator.pub(), listing, true)
         val order = journal.initiate(draft.draftFor(chain), true)
         val tree = order.contract()
-        val raw = "0200000001" + "11".repeat(32) + "0000000000ffffffff01a08601000000000022" +
-            tree.scriptPubKey + "00000000"
-        val id = Transaction.read(raw).txid.toString()
-        val tip = "cd".repeat(32)
-        val status = """{"confirmed":true,"block_height":100,"block_hash":"$tip"}"""
-        val paths = mutableMapOf("/block-height/0" to chain.genesis, "/blocks/tip/height" to "100",
-            "/block-height/100" to tip, "/blocks/tip/hash" to tip,
-            "/address/${tree.address}/utxo" to """[{"txid":"$id","vout":0,"value":100000,"status":$status}]""",
-            "/tx/$id/status" to status, "/tx/$id/hex" to raw, "/tx/$id/outspend/0" to """{"spent":false}""")
+        val address = BitcoinNetwork.REGTEST.outputAddress(tree.outputKey.hexToByteArray())
         val broadcasts = mutableListOf<String>()
-        val monitor = TestnetMonitor { path, body ->
-            if (body == null) paths.getValue(path) else {
-                require(path == "/tx")
-                broadcasts.add(body)
-                Transaction.read(body).txid.toString()
+        var changedTip = false
+        // Only translate network identity and address HRP on this disconnected test chain.
+        // The transactions, watch wallet, index, mempool and block history are real Core.
+        val monitor = TestnetMonitor { method, args ->
+            when {
+                method == "getblockhash" && args.single() == "0" -> chain.genesis
+                method == "getblockchaininfo" -> rpc(method).replace("\"regtest\"", "\"test\"")
+                method == "getnetworkinfo" -> """{"networkactive":true,"connections":3}"""
+                method == "getbestblockhash" && changedTip -> "aa".repeat(32)
+                else -> {
+                    if (method == "sendrawtransaction") broadcasts.add(args.single())
+                    val result = core.call(method, *args.map { it.replace(tree.address, address) }.toTypedArray())
+                    if (method == "getdescriptorinfo") result?.replace(address, tree.address) else result
+                }
             }
         }
         fun restart() = OperatorInbox(operator, socket.resolve("unused"), true, true,
             monitor::settle, monitor::receipt, EncryptedOrders(socket, socket.resolve(".env"), chain),
-            catalog = catalog, chain = chain, automaticRatings = true)
+            catalog = catalog, chain = chain, automaticRatings = true, watch = monitor::watch)
         fixture("init", socket.toString(), operator.pub())
         try {
             var bot = restart()
@@ -121,9 +173,16 @@ class TestnetMonitorTest {
             assertEquals(pending, bot.outbox())
             assertEquals(order.initEventId, bot.findOrder(order.orderId)?.initEventId)
             assertEquals(chain.genesis, contract.genesis)
-            paths["/blocks/tip/hash"] = "aa".repeat(32)
+            assertNull(monitor.receipt(tree, 100000))
+            val deposit = rpc("-rpcwallet=miner", "sendtoaddress", address, "0.001")
+            val pendingCoin = assertNotNull(monitor.receipt(tree, 100000))
+            assertEquals(deposit, pendingCoin.txid)
+            assertEquals(0, pendingCoin.confirmations)
+            assertNull(monitor.receipt(tree, 100001))
+            mine(1, miner)
+            changedTip = true
             assertFails { bot.refresh(monitor) }
-            paths["/blocks/tip/hash"] = tip
+            changedTip = false
             bot.refresh(monitor)
             val ready = latest(seller)
             val update = order.readReply(ready)
@@ -136,11 +195,14 @@ class TestnetMonitorTest {
             send(buyer, release.message(order))
             bot.refresh(monitor)
             assertEquals(listOf(release.signedTx), broadcasts)
-            val signed = Transaction.read(release.signedTx)
-            assertEquals(listOf(98692L, 1000L), signed.txOut.map { it.amount.sat })
-            paths["/tx/$id/outspend/0"] = """{"spent":true,"txid":"${release.txid}"}"""
-            paths["/tx/${release.txid}/status"] = status
-            paths["/tx/${release.txid}/hex"] = release.signedTx
+            assertEquals(listOf(98692L, 1000L), Transaction.read(release.signedTx).txOut.map { it.amount.sat })
+            assertNull(monitor.receipt(tree, 100000))
+            assertEquals(EscrowPhase.BROADCAST, order.readReply(latest(buyer)).phase)
+            mine(1, miner)
+            val block = rpc("getbestblockhash")
+            rpc("unloadwallet", WATCH_WALLET)
+            assertFails { monitor.fundingCursor() }
+            rpc("loadwallet", WATCH_WALLET)
             bot = restart()
             bot.reconcile(monitor)
             assertEquals(EscrowPhase.COMPLETED, order.readReply(latest(buyer)).phase)
@@ -149,13 +211,34 @@ class TestnetMonitorTest {
             val scores = aggregate(assertNotNull(bot.approvedRatings(null, approvals)))
             assertEquals(1, scores.getValue(seller.pub()).positive)
             assertEquals(1, scores.getValue(buyer.pub()).positive)
-            paths["/tx/${release.txid}/status"] = """{"confirmed":false}"""
+            rpc("invalidateblock", block)
+            // Build a replacement tip without the payout so txindex can follow the new branch.
+            rpc("generateblock", miner, "[]")
             bot.refresh(monitor)
             assertEquals(emptyMap(), bot.approvedRatings(null, approvals))
-            paths["/tx/${release.txid}/status"] = status
+            mine(1, miner)
             bot.refresh(monitor)
             assertEquals(scores, aggregate(assertNotNull(bot.approvedRatings(null, approvals))))
             assertEquals(1, broadcasts.size)
+
+            // Exercise the independent two-trader path on a fresh outpoint, outside the settled mailbox.
+            rpc("-rpcwallet=miner", "sendtoaddress", address, "0.001")
+            mine(V6_RECOVERY_BLOCKS, miner)
+            val mature = assertNotNull(monitor.receipt(tree, 100000))
+            val coin = FundingCoin(chain.id, mature.txid, mature.index, mature.height + mature.confirmations - 1,
+                mature.confirmations, tree.scriptPubKey, 100000)
+            val refund = TraderFallback(order, mature, true, coin)
+            val refundId = rpc("sendrawtransaction", refund.assemble(coin, refund.sign(buyer, coin, refund.spend),
+                refund.sign(seller, coin, refund.spend)))
+            val deposits = mapOf(order.orderId to (order to mature))
+            assertTrue(monitor.traderSettlements(deposits).isEmpty())
+            mine(1, miner)
+            val recovered = monitor.traderSettlements(deposits).getValue(order.orderId)
+            assertEquals(refundId, recovered.notice.txid)
+            assertTrue(recovered.notice.refund)
+            assertEquals(mature.height + V6_RECOVERY_BLOCKS, recovered.notice.traderProof?.height)
+            repeat(2) { rpc("-rpcwallet=miner", "sendtoaddress", address, "0.001") }
+            assertFailsWith<IllegalArgumentException> { monitor.receipt(tree, 100000) }
             assertFails { EncryptedOrders(socket, socket.resolve(".env")) }
             Unit
         } finally {

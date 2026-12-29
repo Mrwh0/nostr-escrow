@@ -741,10 +741,17 @@ class KeyPathRegtestTest {
         runBlocking { test(core, miner) }
     }
 
-    private fun withCore(test: (RegtestMonitor) -> Unit) {
+    internal fun withIndexedNode(test: suspend (CoreRpc, (List<String>) -> String) -> Unit) =
+        withCore(indexed = true) {
+            val client = BitcoinCli(listOf(cli.toString()) + options)
+            runBlocking { test(client) { args -> rpc(*args.toTypedArray()) } }
+        }
+
+    private fun withCore(indexed: Boolean = false, test: (RegtestMonitor) -> Unit) {
         assumeTrue(System.getenv("LOCALPLEB_CORE_TEST") == "1")
         val node = ProcessBuilder(listOf(bin.resolve("bitcoind").toString()) + options +
-            listOf("-listen=0", "-networkactive=0", "-dnsseed=0", "-fallbackfee=0.00002", "-persistmempool=0"))
+            listOf("-listen=0", "-networkactive=0", "-dnsseed=0", "-fallbackfee=0.00002", "-persistmempool=0",
+                "-txindex=${if (indexed) 1 else 0}"))
             .redirectErrorStream(true).redirectOutput(data.resolve("node.log").toFile()).start()
         try {
             rpc("getblockchaininfo")

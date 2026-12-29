@@ -66,16 +66,7 @@ internal class CombinedCatalog(
     private val regOrder = runBlocking { journal.initiate(unlisted, true) }
     private val catalog = pinned.copy(genericRegtestSince = regOrder.rumor.createdAt)
     private val testOrder = runBlocking { journal.initiate(draft.draftFor(BitcoinNetwork.TESTNET3), true) }
-    private val explorer = TestnetMonitor { path, body ->
-        check(body == null)
-        when (path) {
-            "/block-height/0" -> BitcoinNetwork.TESTNET3.genesis
-            "/blocks/tip/height" -> "100"
-            "/block-height/100", "/blocks/tip/hash" -> "ab".repeat(32)
-            "/address/${testOrder.contract().address}/utxo" -> "[]"
-            else -> error("Unexpected Testnet3 query: $path")
-        }
-    }
+    private val explorer = TestnetMonitor(WatchFixture(testOrder.contract().scriptPubKey))
 
     private fun mailbox(chain: BitcoinNetwork, key: PrivateKey, run: (Path) -> Unit) {
         val home = Files.createTempDirectory("combined-")

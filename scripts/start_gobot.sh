@@ -55,6 +55,9 @@ resume() (
     python3 -B scripts/migrate_postgres.py --secure --verify
     "$bot" --check-localpleb-inbox --auth-reads
 )
+if [ "$worker" = --catalog-bot ]; then
+    "$bot" --check-testnet3-wallet
+fi
 resume regtest "$LOCALPLEB_OPERATOR_HOME"
 if [ "$worker" = --catalog-bot ]; then
     resume testnet3 "$LOCALPLEB_TESTNET3_HOME"
