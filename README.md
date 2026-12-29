@@ -25,7 +25,8 @@ Build and run Gobot from this checkout. For an existing hosted operator
 with disconnected Core already running:
 
 ```sh
-./gradlew verifyLep installDist
+# Only for a development home with no active release:
+# ./gradlew verifyLep installDist
 sh scripts/start_gobot.sh
 curl -fsS http://127.0.0.1:8788/health
 ```
@@ -34,7 +35,10 @@ The launcher uses `~/.local/share/nostr-escrow/hosted` by default, not
 the old standalone operator or a Gradle cache. It expects the existing
 encrypted operator home, `catalog.json`, `bin/bitcoin-cli` and `core/`
 (the parent of the running node's `regtest/`, or a link to that parent).
-Override those paths with the variables below. It verifies storage and
+Override those paths with the variables below. The launcher uses the
+operator home's `current/bin/nostr-escrow` when deployed. Only homes
+without a `current` entry fall back to `build/install`; a dangling link
+fails startup. It verifies storage and
 authenticated reads before starting `screen -r escrow-bot`. Allow a few
 seconds for `remote-inboxes-regtest` health. Do not rebuild the installation
 while its worker is running. Keep private state and backups outside Git.
@@ -89,7 +93,8 @@ reconnects. It never authenticates anonymous writes. The alternative
 `--regtest-bot --remote-inboxes` accepts a comma-separated list in
 `LOCALPLEB_REMOTE_INBOXES` for other providers without authenticated reads.
 The HTTP monitor is not a Nostr relay. This
-mode does not start Testnet3, a reputation publisher or a local relay.
+mode does not start Testnet3 or a local relay. Public reputation delivery
+is off unless explicitly enabled as described below.
 
 ## One mediator for Regtest and Testnet3
 
@@ -193,7 +198,9 @@ one of the two traders. An author who funds must explicitly sign that
 direction. The existing LEP amount, network, role, time, fee and nonce
 checks still apply. A counterparty needs a reachable NIP-17 inbox and
 their own keys to participate; receiving a contract does not mean they
-accepted or delivered anything. No payment or rating is automatic.
+accepted or delivered anything. Admission does not pay or score an order.
+With [automatic ratings](#automatic-marketplace-ratings) enabled, a newly
+admitted escrow can count only after a qualifying confirmed settlement.
 
 Limit the pilot to 32 unexpired generic requests across the mailbox and
 30 per initiator, including completed requests until their original
@@ -203,7 +210,7 @@ day). They reference the exact initiation and carry `capacity_reached` or
 `funding_direction_required`. Replays do not create a contract. A new
 purchase needs a fresh invitation. Invalid, stale, pre-activation or wrong-chain requests do not
 trigger these replies. The pilot does not authorize preapprovals, Testnet3
-orders, legacy requests or public ratings.
+orders or legacy requests. Public rating delivery is a separate opt-in.
 
 Remove `genericRegtestSince` and restart with the catalog to close the
 pilot to new requests. Already admitted orders retain their admission
@@ -364,18 +371,39 @@ the recipient can complete this script path. Retry the exact same decision
 after interrupted delivery. The desk rejects a different outcome or new
 signing round once committed. This cannot revoke a previously signed spend.
 
-### Automatic marketplace ratings (opt-in Regtest)
+### Automatic marketplace ratings
 
-`--regtest-bot --local-relay` and `--catalog-bot --local-relay` can sign
-kind 30382 aggregates with the existing encrypted Regtest mediator identity.
-The combined worker reads only the Regtest approval list and verified
-Regtest settlements. No second signing key is needed. Only the
-marketplace at `ws://127.0.0.1:7777` receives these scores, not the private
-relay. Testnet3, public relay mode and unencrypted mailboxes are excluded.
+One NIP-85 kind 30382 per trader, signed by the existing mediator. The
+`d` tag is the trader's hex public key, not an order or network. The
+combined catalog worker gathers eligible orders across the encrypted
+Regtest and Testnet3 mailboxes, then rebuilds one score. Ambiguous IDs,
+different issuers or a missing refresh for an approved source pause the
+batch. A reorg removes only the affected contributions. If eligibility
+changes later, update the operator's selection, not the Nostr address.
 
-With both traders' consent, place the **complete** set of approved Regtest
+For automatic development ratings set `LOCALPLEB_PUBLISH_RATINGS=auto`
+at startup. For persistent activation with `scripts/start_gobot.sh`, use
+an empty owner-only `regtest-bot/ratings-auto` file under the operator home.
+An explicit environment setting overrides this marker. Start with `0`
+to stop hosted publication. Do not combine automatic mode with a manual
+order list or a separate signing identity. Inform participants that
+confirmed development outcomes contribute to public trader scores.
+
+Only new escrows admitted while automatic mode is on are enrolled. The
+encrypted mailbox journals enrollment with the contract. Existing orders,
+replays, greetings and private purchases are not enrolled retroactively.
+Restart does not reset enrollment. Neither a new order nor a pending spend
+earns credit. The worker signs cumulative replacements once confirmed.
+One worker must own the complete history for a given issuer. The hosted
+inbox command serves Regtest only. Use the combined catalog command for
+two chains; never let a single-chain worker replace their combined totals.
+
+### Manual pilot alternative
+
+With both traders' consent, place the **complete** set of approved
 order IDs (not listing or transaction IDs) in `rating-orders.txt` inside
-the active `regtest-bot` directory. Use 1-32 distinct lowercase 64-hex
+the active `regtest-bot` directory (also for combined mode), or in
+`testnet3-bot` for a Testnet3-only worker. Use 1-32 distinct lowercase 64-hex
 IDs, one per line, mode `0600`. Replace the file atomically; for example,
 with `dir` set to that directory and two approved orders:
 
@@ -400,6 +428,29 @@ confirmed dispute counts only against the loser. A reorg retracts just
 the affected contributions. Removing a file stops future syncs; it does
 not delete prior assertions from the relay. Never run multiple writers
 for the same issuer and marketplace.
+
+### Public rating delivery
+
+Local modes default to `ws://127.0.0.1:7777`. Remote inbox mode defaults
+to no publisher. `LOCALPLEB_PUBLISH_RATINGS=auto` (new admissions) or
+`LOCALPLEB_PUBLISH_RATINGS=1` (manual list) sends the totals to
+`wss://nostr.read-books.org` instead. The issuer's
+public key must be in the market's `mediators.allow`. Never run separate
+workers for subsets of the same issuer's history: use the combined bot.
+Neither the issuer nor the market is derived from inbox advertisements.
+For a complete approved batch the publisher checks
+the latest verified assertion on each market and sends the same signed
+copy only to markets missing that revision. Incomplete reads pause the
+batch. A zero-count withdrawal has no rank. The current worker pauses if
+any issuer page or the union of existing and newly scored subjects reaches
+100, including previous withdrawals. This bound applies in automatic and
+manual modes; it does not interrupt escrow processing.
+
+A signature authenticates the mediator's statement, not public proof of
+the underlying trades. Development totals may include test coins. No
+transaction, order, network, counterparty or chat data is in the assertion.
+The two-market test uses disposable keys and maps both example URLs to
+private loopback fixtures.
 
 ### Standalone v6 marketplace ratings (opt-in Regtest)
 
@@ -570,7 +621,7 @@ LOCALPLEB_PG_TEST=1 LOCALPLEB_CORE_TEST=1 ./gradlew test \
   --tests '*ReputationTest*'
 ```
 
-Expect eight tests with no skips. The batch interleaves two payouts and two
+Expect ten tests with no skips. The batch interleaves two payouts and two
 agreed refunds for the same listing, reopens the encrypted mailbox, checks
 signed kind-30382 counts across a reorg, then spends the four recovered
 fee outputs to a new disconnected Core address. The live listener test

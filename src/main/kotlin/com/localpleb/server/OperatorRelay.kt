@@ -85,7 +85,8 @@ internal fun loadOperator(
     }
     return OperatorInbox(key, directory.resolve(mailbox), mode != "isolated",
         localAgents = encrypted != null, settlement = core::settle, lookup = core::receipt, encrypted = encrypted,
-        recoveryOnly = encrypted != null && catalog == null, catalog = catalog, chain = core.chain)
+        recoveryOnly = encrypted != null && catalog == null, catalog = catalog, chain = core.chain,
+        automaticRatings = System.getenv("LOCALPLEB_PUBLISH_RATINGS") == "auto")
 }
 
 internal fun Application.orderSnapshotWorker(inbox: OperatorInbox, directory: Path) {

@@ -9,13 +9,15 @@ separate. Keep the existing single-chain commands and LEP pin.
 Use one NIP-17 history/live subscription and paced sender per identity.
 Each mailbox checks signed requests against its own chain and later
 messages against its own order records. Dispatch operator commands to
-exactly one matching order. Keep ratings and local HTTP diagnostics on
-Regtest only. Do not migrate identities or create missing mailboxes.
+exactly one matching order. Keep local HTTP diagnostics on Regtest only.
+The [ratings worker](ratings-delivery-plan.md) now combines eligible
+settlements from both mailboxes under one issuer. Do not migrate
+identities or create missing mailboxes.
 
 Exercise two disposable PostgreSQL clusters, disconnected Core, simulated
 Testnet3 observations and signed messages on a temporary relay. Cover
 wrong identity, overlapping homes, restart, duplicate delivery, console
-routing and ratings isolation. Verify the packaged distribution and run
+routing and unambiguous rating eligibility. Verify the packaged distribution and run
 the existing single-chain and encrypted recovery checks.
 
 ## Verification
@@ -34,7 +36,7 @@ produce separate contracts. Each buyer copy is acknowledged only in its
 source mailbox. Reopening both homes preserves the two pending copies per
 order and each network's order count. The test also checks both maintenance
 locks from another process, wrong genesis, wrong identity, same home,
-unknown and ambiguous console IDs, Regtest-only quotes and rating approvals.
+unknown and ambiguous console IDs, Regtest-only quotes and cross-chain rating approvals.
 
 Local results: 56 JVM tests and four Python storage tests passed, no skips.
 The packaged command also rejected missing homes and a relative home before

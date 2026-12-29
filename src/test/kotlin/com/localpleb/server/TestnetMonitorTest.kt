@@ -22,7 +22,6 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertNotNull
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class TestnetMonitorTest {
@@ -81,12 +80,11 @@ class TestnetMonitorTest {
         }
         fun restart() = OperatorInbox(operator, socket.resolve("unused"), true, true,
             monitor::settle, monitor::receipt, EncryptedOrders(socket, socket.resolve(".env"), chain),
-            catalog = catalog, chain = chain)
+            catalog = catalog, chain = chain, automaticRatings = true)
         fixture("init", socket.toString(), operator.pub())
         try {
             var bot = restart()
-            assertNull(reputationWorker(bot, socket.resolve("rating-orders.txt"),
-                configured = order.orderId, separateIssuer = false))
+            assertTrue(bot.canPublishRatings)
             fun send(key: PrivateKey, message: NostrEnvelope) = bot.accept(wrapMessage(key, message, operator.pub()))
             fun latest(key: PrivateKey) = assertNotNull(handleKind1059EventFull(
                 bot.outbox().last { it.tags.single()[1] == key.pub() }, key))
@@ -146,6 +144,17 @@ class TestnetMonitorTest {
             bot = restart()
             bot.reconcile(monitor)
             assertEquals(EscrowPhase.COMPLETED, order.readReply(latest(buyer)).phase)
+            val approvals = socket.resolve("rating-orders.txt")
+            bot.refresh(monitor)
+            val scores = aggregate(assertNotNull(bot.approvedRatings(null, approvals)))
+            assertEquals(1, scores.getValue(seller.pub()).positive)
+            assertEquals(1, scores.getValue(buyer.pub()).positive)
+            paths["/tx/${release.txid}/status"] = """{"confirmed":false}"""
+            bot.refresh(monitor)
+            assertEquals(emptyMap(), bot.approvedRatings(null, approvals))
+            paths["/tx/${release.txid}/status"] = status
+            bot.refresh(monitor)
+            assertEquals(scores, aggregate(assertNotNull(bot.approvedRatings(null, approvals))))
             assertEquals(1, broadcasts.size)
             assertFails { EncryptedOrders(socket, socket.resolve(".env")) }
             Unit

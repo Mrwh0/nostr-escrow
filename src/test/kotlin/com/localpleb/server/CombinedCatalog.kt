@@ -155,7 +155,11 @@ internal class CombinedCatalog(
                 assertEquals(emptyMap(), local.approvedRatings(regOrder.orderId, approvals))
                 assertFailsWith<IllegalArgumentException> { local.approvedRatings(testOrder.orderId, approvals) }
                 assertTrue(local.canPublishRatings)
-                assertFalse(publicTest.canPublishRatings)
+                assertTrue(publicTest.canPublishRatings)
+                val both = "${regOrder.orderId},${testOrder.orderId}"
+                assertNull(local.approvedRatings(both, approvals, publicTest))
+                publicTest.refresh(explorer)
+                assertEquals(emptyMap(), local.approvedRatings(both, approvals, publicTest))
             }
             checkAdmissionLimits(reg, test)
         }

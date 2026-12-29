@@ -175,7 +175,8 @@ internal class OperatorInbox(
     private val encrypted: EncryptedOrders? = null,
     private val recoveryOnly: Boolean = false,
     private val catalog: RehearsalCatalog? = null,
-    private val chain: BitcoinNetwork = BitcoinNetwork.REGTEST
+    private val chain: BitcoinNetwork = BitcoinNetwork.REGTEST,
+    val automaticRatings: Boolean = false
 ) {
     val operator = key.xOnlyPublicKey().value.toHexString()
     val encryptedStorage get() = encrypted != null
@@ -199,7 +200,10 @@ internal class OperatorInbox(
     var settlements: Map<String, RatedSettlement>? = null
         private set
 
-    val canPublishRatings get() = localAgents && encryptedStorage && chain == BitcoinNetwork.REGTEST
+    val canPublishRatings get() = localAgents && encryptedStorage && !recoveryOnly
+
+    @Synchronized
+    fun enrolledOrders(): Set<String> = orders.keys.filterTo(mutableSetOf()) { "rating:$it" in state.processed }
 
     fun inboxReadSigner(url: String, recipient: String): SecureSigner? {
         if (url != HOSTED_INBOX || recipient != operator || !encryptedStorage || chain != BitcoinNetwork.REGTEST) {
@@ -208,9 +212,11 @@ internal class OperatorInbox(
         return SecureSigner(operator) { signHashSchnorr(it, key) }
     }
 
-    fun ratingPublisher(relay: NostrRelayRepository, port: Int): ReputationPublisher {
+    fun ratingPublisher(relay: NostrRelayRepository, port: Int, hosted: Boolean = false): ReputationPublisher {
         require(canPublishRatings)
-        return ReputationPublisher(SecureSigner(operator) { signHashSchnorr(it, key) }, relay, port)
+        val signer = SecureSigner(operator) { signHashSchnorr(it, key) }
+        return if (hosted) ReputationPublisher.hosted(signer, relay, listOf("wss://nostr.read-books.org"))
+        else ReputationPublisher(signer, relay, port)
     }
 
     init {
@@ -368,7 +374,11 @@ internal class OperatorInbox(
         } else null
         val initial = Record(wrap.id, 1, null, mediatorPubnonce = nonce, genericRegtest = generic)
         val copies = replyCopies(order, initial, null)
-        commit(state.copy(events = events, orders = state.orders + (order.orderId to initial)).enqueue(copies), order)
+        // Commit enrollment with first admission, never on replay or when an older order settles.
+        val processed = if (automaticRatings && canPublishRatings) state.processed + "rating:${order.orderId}"
+            else state.processed
+        commit(state.copy(events = events, orders = state.orders + (order.orderId to initial),
+            processed = processed).enqueue(copies), order)
         orders[order.orderId] = order
     }
 
@@ -805,8 +815,9 @@ internal class OperatorInbox(
             updatePayout(order, current, payout, release, rumor, depth, phase)
         }
         if (retiredRefund || depth <= 0 || !order.usesAgentKeys || order.order.exampleAmount) return null
-        return RatedSettlement(order.initiator, order.counterparty, release.mediated, release.refund,
-            "${payout.coin.txid}:${payout.coin.index}", agreedRefund = current.consentWrap != null)
+        val spent = chain.scoped("${payout.coin.txid}:${payout.coin.index}")
+        return RatedSettlement(order.mediator, order.initiator, order.counterparty, release.mediated, release.refund,
+            spent, agreedRefund = current.consentWrap != null)
     }
 
     private fun suspendPayout(order: OrderRequest, current: Record, payout: Payout, live: RegtestReceipt?) {

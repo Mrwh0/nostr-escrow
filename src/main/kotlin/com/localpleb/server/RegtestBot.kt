@@ -29,6 +29,7 @@ import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 
 private const val BOT_PORT = 8788
+private val publishRatings get() = System.getenv("LOCALPLEB_PUBLISH_RATINGS") in setOf("1", "auto")
 internal val localOrigin = Regex("""https?://(localhost|127\.0\.0\.1)(:[0-9]+)?""")
 private val reference = Regex("[0-9a-f]{64}")
 
@@ -72,7 +73,7 @@ internal fun startCatalogBot() {
             nostrWorkers(local, test)
             fundingWorker(local, core)
             fundingWorker(test, explorer)
-            reputationWorker(local, directory.resolve("rating-orders.txt"))
+            reputationWorker(local, directory.resolve("rating-orders.txt"), second = test, hosted = publishRatings)
             escrowRoutes("local-catalog")
             regtestRoutes(local, core)
         }.start(wait = true)
@@ -115,6 +116,7 @@ internal fun startTestnet3Bot() {
         embeddedServer(CIO, host = "127.0.0.1", port = 8789) {
             nostrWorkers(inbox)
             fundingWorker(inbox, monitor)
+            reputationWorker(inbox, directory.resolve("rating-orders.txt"), hosted = publishRatings)
         }.start(wait = true)
     }
 }
@@ -139,6 +141,7 @@ internal fun startRemoteRegtest(inboxes: RemoteInboxes) {
             escrowRoutes("remote-inboxes-regtest")
             nostrWorkers(inbox, remote = inboxes)
             fundingWorker(inbox, core)
+            if (publishRatings) reputationWorker(inbox, directory.resolve("rating-orders.txt"), hosted = true)
             regtestRoutes(inbox, core)
         }.start(wait = true)
     }
@@ -175,7 +178,7 @@ private fun runBot(directory: Path, network: Boolean, local: Boolean) {
         escrowRoutes("$mode-regtest")
         if (network) nostrWorkers(inbox) else operatorRelay(inbox)
         fundingWorker(inbox, core)
-        if (local) reputationWorker(inbox, directory.resolve("rating-orders.txt"))
+        if (local) reputationWorker(inbox, directory.resolve("rating-orders.txt"), hosted = publishRatings)
         if (local && !inbox.encryptedStorage) orderSnapshotWorker(inbox, directory)
         regtestRoutes(if (local) inbox else null, core)
     }.start(wait = true)
