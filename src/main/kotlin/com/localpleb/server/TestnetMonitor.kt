@@ -148,7 +148,10 @@ internal class TestnetMonitor(private val rpc: CoreRpc = testnetRpc()) : Settlem
         }
     }
 
-    override fun inspectRelease(release: SignedRelease, coin: RegtestReceipt): ReleaseObservation = stable { tip ->
+    override fun inspectRelease(
+        order: OrderRequest, release: SignedRelease, coin: RegtestReceipt
+    ): ReleaseObservation = stable { tip ->
+        require(order.network == chain && release.orderId == order.orderId)
         val tx = Transaction.read(release.signedTx)
         val input = tx.txIn.single().outPoint
         require(tx.txid.toString() == release.txid && input.txid.toString() == coin.txid &&
@@ -157,22 +160,30 @@ internal class TestnetMonitor(private val rpc: CoreRpc = testnetRpc()) : Settlem
         val depth = funding.depth
         if (depth == 0) return@stable ReleaseObservation.Missing
         val height = tip - depth + 1
+        val parent = funding.tx.txOut[coin.index]
+        check(parent.publicKeyScript.toHex() == order.contract().scriptPubKey && parent.amount.sat == order.order.sats)
         val output = unspent(coin.txid, coin.index)
         if (output == null) {
             val spend = transaction(release.txid, tip) ?: return@stable ReleaseObservation.Missing
             check(spend.depth <= depth && spend.tx.txIn.single().outPoint == input)
             return@stable ReleaseObservation.Seen(spend.depth)
         }
-        val parent = funding.tx.txOut[coin.index]
         check(matchesOutput(output, parent.publicKeyScript.toHex(), parent.amount.sat) &&
             output.field("confirmations").int == depth)
         val live = coin.copy(height = height, confirmations = depth)
-        val eligible = height == coin.height && depth >= coin.confirmations && (!release.mediated || depth >= 144)
+        val indexed = FundingCoin(chain.id, coin.txid, coin.index, tip, depth, parent.publicKeyScript.toHex(), parent.amount.sat)
+        val eligible = try {
+            indexed.validate(order, coin, release.mediated)
+            true
+        } catch (_: IllegalArgumentException) {
+            // A reorg can leave a signed release temporarily ineligible. Keep it held.
+            false
+        }
         ReleaseObservation.Unspent(live, eligible)
     }
 
-    override fun settle(release: SignedRelease, coin: RegtestReceipt): Int {
-        when (val observed = inspectRelease(release, coin)) {
+    override fun settle(order: OrderRequest, release: SignedRelease, coin: RegtestReceipt): Int {
+        when (val observed = inspectRelease(order, release, coin)) {
             is ReleaseObservation.Seen -> return observed.depth
             is ReleaseObservation.Unspent -> check(observed.eligible)
             ReleaseObservation.Missing -> error("Deposit unavailable")

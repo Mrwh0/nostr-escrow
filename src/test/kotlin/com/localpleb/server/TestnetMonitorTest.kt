@@ -5,6 +5,7 @@ import com.localpleb.shared.bitcoin.outputAddress
 import com.localpleb.shared.crypto.generateRandomKeyPair
 import com.localpleb.shared.crypto.secp.PrivateKey
 import com.localpleb.shared.crypto.signHashSchnorr
+import com.localpleb.shared.escrow.CLAIM_PAYOUT
 import com.localpleb.shared.escrow.EscrowPhase
 import com.localpleb.shared.escrow.FundingCoin
 import com.localpleb.shared.escrow.NonceJournal
@@ -192,6 +193,17 @@ class TestnetMonitorTest {
             bot = restart()
             bot.reconcile(monitor)
             val release = journal.release(order, latest(buyer), contribution, buyer)
+            val receipt = assertNotNull(update.receipt)
+            assertFails { monitor.inspectRelease(regOrder, release, receipt) }
+            assertFails { monitor.inspectRelease(order, release.copy(orderId = regOrder.orderId), receipt) }
+            // Probe the monitor's maturity decision only, without submitting a claim.
+            val claim = release.copy(type = CLAIM_PAYOUT)
+            fun eligible() = (monitor.inspectRelease(order, claim, receipt) as ReleaseObservation.Unspent).eligible
+            mine(tree.disputeBlocks - receipt.confirmations - 1, miner)
+            assertTrue(!eligible())
+            mine(1, miner)
+            assertTrue(eligible())
+            assertTrue(broadcasts.isEmpty())
             send(buyer, release.message(order))
             bot.refresh(monitor)
             assertEquals(listOf(release.signedTx), broadcasts)

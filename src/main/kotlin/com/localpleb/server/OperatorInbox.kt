@@ -170,7 +170,7 @@ internal class OperatorInbox(
     private val file: Path,
     private val network: Boolean = false,
     private val localAgents: Boolean = false,
-    private val settlement: ((SignedRelease, RegtestReceipt) -> Int)? = null,
+    private val settlement: ((OrderRequest, SignedRelease, RegtestReceipt) -> Int)? = null,
     private val lookup: ((RegtestEscrow, Long) -> RegtestReceipt?)? = null,
     private val encrypted: EncryptedOrders? = null,
     private val recoveryOnly: Boolean = false,
@@ -771,7 +771,7 @@ internal class OperatorInbox(
                 receipts[id] = core.receipt(order.contract(), order.order.sats)
             } else {
                 val (release, _) = verifiedRelease(order, payout)
-                observations[id] = core.inspectRelease(release, payout.coin)
+                observations[id] = core.inspectRelease(order, release, payout.coin)
             }
         }
         check(core.fundingCursor() == cursor) { "Chain changed during mediator recovery; retry startup" }
@@ -793,7 +793,7 @@ internal class OperatorInbox(
         // Observe already signed regtest.20 refunds, but never submit or rate them.
         val retiredRefund = order.asyncV6 && release.refund && !release.mediated
         val paused = current.trader != null || current.phase == EscrowPhase.OUTPUT_MISSING || payout.heldCoin != null
-        val depth = when (val observed = startup ?: core?.inspectRelease(release, payout.coin)) {
+        val depth = when (val observed = startup ?: core?.inspectRelease(order, release, payout.coin)) {
             is ReleaseObservation.Seen -> observed.depth
             ReleaseObservation.Missing -> {
                 suspendPayout(order, current, payout, null)
@@ -806,9 +806,9 @@ internal class OperatorInbox(
                     return null
                 }
                 if (startup != null) return null
-                requireNotNull(settlement)(release, payout.coin)
+                requireNotNull(settlement)(order, release, payout.coin)
             }
-            null -> if (retiredRefund || paused) return null else requireNotNull(settlement)(release, payout.coin)
+            null -> if (retiredRefund || paused) return null else requireNotNull(settlement)(order, release, payout.coin)
         }
         val phase = when {
             depth == 0 -> EscrowPhase.BROADCAST
