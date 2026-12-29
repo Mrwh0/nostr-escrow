@@ -543,10 +543,16 @@ Neither the issuer nor the market is derived from inbox advertisements.
 For a complete approved batch the publisher checks
 the latest verified assertion on each market and sends the same signed
 copy only to markets missing that revision. Incomplete reads pause the
-batch. A zero-count withdrawal has no rank. The current worker pauses if
-any issuer page or the union of existing and newly scored subjects reaches
-100, including previous withdrawals. This bound applies in automatic and
-manual modes; it does not interrupt escrow processing.
+batch. A zero-count withdrawal has no rank.
+
+The publisher reads 100 events **per page**, not per issuer. It repeats
+the oldest second on full pages so tied events cannot be skipped. If a
+whole page shares a timestamp, it requests up to 600 events ending at
+that second and waits for the relay's end-of-stored-events marker. A
+missing boundary, 600 events in one second, or a read exceeding the
+one-minute budget per market leaves the batch for retry without writes.
+New writes are paced below five per second on hosted markets and below
+100 per second on loopback. These checks do not block escrow processing.
 
 A signature authenticates the mediator's statement, not public proof of
 the underlying trades. Development totals may include test coins. No

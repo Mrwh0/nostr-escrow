@@ -17,6 +17,11 @@
    same encrypted commit as its first contract. Do not infer eligibility
    from timestamps, old orders or a later replay. Preserve manual mode
    for isolated pilots. Recheck both sources before replacing any scores.
+6. Read the complete issuer history in bounded pages before any writes.
+   Repeat the boundary second and deduplicate event IDs. For a crowded
+   second, require a complete, bounded relay response before advancing.
+   Pace large batches so Gobot never creates an unpageable timestamp.
+   Exercise the 100th subject, restart, withdrawals and a failed later page.
 
 ## Verification
 

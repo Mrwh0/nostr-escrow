@@ -11,6 +11,9 @@ import com.localpleb.shared.nostr.REPUTATION_KIND
 import com.localpleb.shared.nostr.REPUTATION_LIFETIME
 import com.localpleb.shared.nostr.Reputation
 import com.localpleb.shared.nostr.latestAssertions
+import com.localpleb.shared.nostr.models.ClosedMessage
+import com.localpleb.shared.nostr.models.EoseMessage
+import com.localpleb.shared.nostr.models.EventMessage
 import com.localpleb.shared.nostr.models.Filter
 import com.localpleb.shared.nostr.models.NostrEnvelope
 import io.ktor.client.HttpClient
@@ -21,14 +24,17 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.slf4j.LoggerFactory
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
 import kotlin.time.Clock
+import kotlin.time.TimeSource
 
 internal data class RatedSettlement(
     val mediator: String,
@@ -58,6 +64,9 @@ internal fun aggregate(confirmed: Map<String, RatedSettlement>): Map<String, Rep
 }
 
 private const val BATCH_MS = 60_000L
+private const val DENSE_LIMIT = 600 // Public strfry's maximum per filter, not a total subject limit.
+private const val MARKET_WRITE_MS = 210L // The hosted relay refills five author tokens per second.
+private const val LOCAL_WRITE_MS = 1_000L / PAGE_LIMIT + 1
 
 internal class ReputationPublisher private constructor(
     private val signer: SecureSigner, private val relay: NostrRelayRepository,
@@ -78,16 +87,66 @@ internal class ReputationPublisher private constructor(
 
     private val pending = mutableMapOf<String, Assertion>()
 
+    // A full RelayPage stops at its cap, even without EOSE. Never skip the rest of a tied second.
+    private suspend fun denseSecond(market: String, filter: Filter, second: Long): List<NostrEnvelope>? {
+        val events = mutableListOf<NostrEnvelope>()
+        // Use only until: relays disagree on inclusive since, and LEP caps since-based live bursts.
+        val expanded = filter.copy(until = second, limit = DENSE_LIMIT)
+        val end = withTimeoutOrNull(10_000) {
+            relay.subscribeToEvents(listOf(market), listOf(expanded)).firstOrNull { message ->
+                when (message) {
+                    is EventMessage -> {
+                        val event = message.event
+                        if (message.relayUrl != market || event.kind != REPUTATION_KIND ||
+                            event.pubkey != signer.pubKeyHex || event.createdAt !in 1..second
+                        ) return@firstOrNull true
+                        events.add(event)
+                        events.size > DENSE_LIMIT
+                    }
+                    is ClosedMessage, is EoseMessage -> true
+                    else -> false
+                }
+            }
+        }
+        if (end !is EoseMessage || end.relayUrl != market) return null
+        return events.filter { it.createdAt == second }.takeIf { it.size < DENSE_LIMIT }
+    }
+
     private suspend fun read(market: String, now: Long): Map<String, Assertion>? {
         val filter = Filter(kinds = listOf(REPUTATION_KIND), authors = listOf(signer.pubKeyHex), limit = PAGE_LIMIT)
-        val page = relay.fetchPage(market, filter) ?: return null
-        if (page.size >= PAGE_LIMIT) return null
-        // Never forward an old signed event with additional tags to another market.
-        val eligible = page.filter { event ->
-            event.tags.all { it.size == 2 && it.first() in ratingTags } &&
-                event.tags.none { it.first() == "d" && it.last() == signer.pubKeyHex }
+        val scores = mutableMapOf<String, Assertion>()
+        var boundary = emptySet<String>()
+        var until: Long? = null
+        while (true) {
+            val page = relay.fetchPage(market, filter.copy(until = until)) ?: return null
+            if (page.any { it.createdAt !in 1..(until ?: Long.MAX_VALUE) }) return null
+            val full = page.size == PAGE_LIMIT
+            val oldest = page.minOfOrNull { it.createdAt } ?: 0L
+            val tied = full && page.all { it.createdAt == oldest }
+            val rows = if (tied) denseSecond(market, filter, oldest) ?: return null else page
+            val ids = rows.mapTo(mutableSetOf()) { it.id }
+            if (!ids.containsAll(boundary) || tied && page.any { it.id !in ids }) return null
+
+            // Defer an incomplete boundary second. Verify each complete second just once, newest first.
+            val complete = if (full && !tied) rows.filter { it.createdAt > oldest } else rows
+            val eligible = complete.filter { event ->
+                event.tags.all { it.size == 2 && it.first() in ratingTags } &&
+                    event.tags.none { it.first() == "d" && it.last() == signer.pubKeyHex }
+            }
+            latestAssertions(eligible, signer.pubKeyHex, now).forEach { (key, value) ->
+                scores.putIfAbsent(key, value)
+            }
+            if (!full) break
+            if (tied) {
+                if (oldest == 1L) break
+                until = oldest - 1
+                boundary = emptySet()
+            } else {
+                until = oldest
+                boundary = page.filter { it.createdAt == oldest }.mapTo(mutableSetOf()) { it.id }
+            }
         }
-        return latestAssertions(eligible, signer.pubKeyHex, now)
+        return scores
     }
 
     suspend fun sync(orders: Map<String, RatedSettlement>, now: Long): Boolean {
@@ -97,11 +156,15 @@ internal class ReputationPublisher private constructor(
                 orderId.matches(it.initiator) && orderId.matches(it.counterparty)
         })
         val totals = aggregate(orders)
-        val pages = markets.associateWith { read(it, now) ?: return false }
+        val pages = markets.associateWith { market ->
+            withTimeoutOrNull(BATCH_MS) { read(market, now) } ?: return false
+        }
         val subjects = pages.values.flatMap { it.keys }.toSet() + totals.keys
-        if (subjects.size >= PAGE_LIMIT) return false
         var complete = true
         pending.keys.retainAll(subjects)
+        val started = TimeSource.Monotonic.markNow()
+        val interval = if (markets.any { it.startsWith("wss://") }) MARKET_WRITE_MS else LOCAL_WRITE_MS
+        var wrote = false
         for (subject in subjects) {
             val score = totals[subject] ?: Reputation()
             val copies = pages.values.mapNotNull { it[subject] } + listOfNotNull(pending[subject])
@@ -113,15 +176,20 @@ internal class ReputationPublisher private constructor(
                 complete = false
                 continue
             }
-            val next = current ?: Assertion(subject, score, score.sign(subject, now, signer))
+            if (current != null && pages.values.all { it[subject]?.event?.id == current.event.id }) {
+                pending.remove(subject)
+                continue
+            }
+            // Pace only writes, not unchanged subjects. Give long batches real, non-future timestamps.
+            if (wrote) delay(interval)
+            wrote = true
+            val next = current ?: Assertion(subject, score, score.sign(subject, now + started.elapsedNow().inWholeSeconds, signer))
             val missing = markets.filter { pages.getValue(it)[subject]?.event?.id != next.event.id }
-            if (missing.isNotEmpty()) {
-                pending[subject] = next
-                val delivered = relay.publishEvent(missing, next.event.copy(relayUrl = null))
-                if (missing.any { delivered[it] != true }) {
-                    complete = false
-                    continue
-                }
+            pending[subject] = next
+            val delivered = relay.publishEvent(missing, next.event.copy(relayUrl = null))
+            if (missing.any { delivered[it] != true }) {
+                complete = false
+                continue
             }
             pending.remove(subject)
         }
