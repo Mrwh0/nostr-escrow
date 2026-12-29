@@ -443,6 +443,13 @@ class KeyPathRegtestTest {
     }
 
     @Test
+    fun hostedMediatorReplaysTestnet3AndRoutesLiveRegtestSeparately() {
+        val nak = System.getenv("NAK_BIN")
+        assumeTrue(!nak.isNullOrBlank() && System.getenv("LOCALPLEB_PG_TEST") == "1")
+        withCore { core -> CombinedCatalog(core, operator, buyer, seller).exercise(requireNotNull(nak), hosted = true) }
+    }
+
+    @Test
     fun concurrentSellerLastSettlements() {
         val nak = System.getenv("NAK_BIN")
         assumeTrue(!nak.isNullOrBlank() && System.getenv("LOCALPLEB_PG_TEST") == "1")

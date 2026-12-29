@@ -34,18 +34,25 @@ private suspend fun NostrRelayRepository.hostedList(owner: String): NostrEnvelop
 internal fun hostedRegistration(publishFor: String?, checkWrap: String? = null) {
     require(checkWrap == null || publishFor == null && checkWrap.matches(Regex("[0-9a-f]{64}")))
     require(!System.getenv("LOCALPLEB_OPERATOR_HOME").isNullOrBlank())
-    require((System.getenv("LOCALPLEB_ESCROW_CHAIN") ?: "regtest") == "regtest")
-    val policy = Path.of(requireNotNull(System.getenv("LOCALPLEB_REGTEST_CATALOG")))
+    val chain = when (System.getenv("LOCALPLEB_ESCROW_CHAIN") ?: "regtest") {
+        "regtest" -> BitcoinNetwork.REGTEST
+        "testnet3" -> BitcoinNetwork.TESTNET3
+        else -> error("Unknown escrow chain")
+    }
+    val policy = Path.of(requireNotNull(System.getenv("LOCALPLEB_${chain.id.uppercase()}_CATALOG")))
     val catalog = Json.decodeFromString<RehearsalCatalog>(Files.readString(policy))
     require(publishFor == null || publishFor == catalog.operator) { "Expected the configured operator public key" }
-    val directory = stateDirectory(operatorHome)
+    val directory = if (chain == BitcoinNetwork.TESTNET3) {
+        require(!Files.exists(stateDirectory(operatorHome)))
+        operatorHome.resolve("testnet3-bot")
+    } else stateDirectory(operatorHome)
     withOperatorLock(directory) {
-        localCore(directory).checkNetwork()
-        val store = EncryptedOrders(directory.resolve("secure-pg"), operatorHome.resolve(".env"), BitcoinNetwork.REGTEST)
+        if (chain == BitcoinNetwork.TESTNET3) TestnetMonitor().fundingCursor() else localCore(directory).checkNetwork()
+        val store = EncryptedOrders(directory.resolve("secure-pg"), operatorHome.resolve(".env"), chain)
         val key = parseIdentity(store.identity())
         try {
             val inbox = OperatorInbox(key, directory.resolve("unused.json"), network = true,
-                localAgents = true, encrypted = store, recoveryOnly = true)
+                localAgents = true, encrypted = store, recoveryOnly = true, chain = chain)
             val owner = inbox.operator
             check(owner == catalog.operator)
             inbox.checkRecovery()

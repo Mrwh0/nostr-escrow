@@ -96,6 +96,41 @@ The HTTP monitor is not a Nostr relay. This
 mode does not start Testnet3 or a local relay. Public reputation delivery
 is off unless explicitly enabled as described below.
 
+## Hosted Testnet3
+
+For the **same** mediator operating both networks, use one hosted process
+instead of running two bots. Stop the previous worker before switching.
+Keep the existing Regtest home and set two additional absolute paths:
+
+```sh
+export LOCALPLEB_TESTNET3_HOME=/private/testnet3-home
+export LOCALPLEB_TESTNET3_CATALOG=/private/approved-testnet3-catalog.json
+export LOCALPLEB_PUBLISH_RATINGS=0
+sh scripts/start_gobot.sh --with-testnet3
+curl -fsS http://127.0.0.1:8788/health
+```
+
+The launcher checks both existing stores and authenticated reads before
+starting `--catalog-bot --localpleb-inbox --auth-reads`. Verify the active
+release supports these flags. Health should report `remote-inboxes-catalog`
+and both chains. The default launcher remains Regtest-only. Both catalogs
+must name the same operator. Each chain checks its own exact signed listing
+IDs and participants. `genericRegtestSince` cannot authorize Testnet3.
+Do not reuse an old product ID in place of a newly signed listing event.
+One NIP-42 reader handles history and live delivery; each mailbox validates
+the order network and keeps its own settlement monitor and pending copies.
+Do not switch a local mailbox to the hosted transport with pending replies.
+An existing Regtest `ratings-auto` marker does not opt Testnet3 into public
+ratings. Choose `0` to pause publication or `auto` after approval for both.
+
+For a **Testnet3-only** operator, use the dedicated home and variables in
+the Testnet3 section. With the encrypted cluster started and verified, use
+`--check-localpleb-inbox --auth-reads` and the separate registration step
+above if needed. Run `--testnet3-bot --localpleb-inbox --auth-reads` instead
+of `--testnet3-bot --local-relay`. Health is on `127.0.0.1:8789/health`.
+No wallet RPC is needed. Never start this mode alongside the combined bot.
+Keep ratings off for a single-chain worker if this issuer has a combined history.
+
 ## One mediator for Regtest and Testnet3
 
 LocalPleb's `scripts/start_local_escrow.sh` uses `--catalog-bot --local-relay`.
@@ -142,8 +177,8 @@ either home. Use that home's network-specific settings for backups.
 
 Use `./gradlew installDist` and run `build/install/nostr-escrow/bin/nostr-escrow --check-testnet3`
 for a read-only genesis and tip check. No Bitcoin Core installation, wallet
-RPC, SSH or Blockstream key is needed. This mode uses the existing local
-NIP-17 relay, not public Nostr discovery. It does not start a second relay.
+RPC, SSH or Blockstream key is needed. The local command below uses the
+existing local NIP-17 relay. For hosted delivery see [Hosted Testnet3](#hosted-testnet3).
 
 For a new Testnet3 deployment use a test identity file (mode 0600,
 `NOSTR_PARTICIPANT_NPUB` and `NOSTR_PARTICIPANT_NSEC`) matching the approved
@@ -394,8 +429,8 @@ encrypted mailbox journals enrollment with the contract. Existing orders,
 replays, greetings and private purchases are not enrolled retroactively.
 Restart does not reset enrollment. Neither a new order nor a pending spend
 earns credit. The worker signs cumulative replacements once confirmed.
-One worker must own the complete history for a given issuer. The hosted
-inbox command serves Regtest only. Use the combined catalog command for
+One worker must own the complete history for a given issuer.
+Use the combined catalog command for
 two chains; never let a single-chain worker replace their combined totals.
 
 ### Manual pilot alternative

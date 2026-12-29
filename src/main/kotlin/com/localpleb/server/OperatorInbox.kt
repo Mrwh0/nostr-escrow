@@ -206,7 +206,7 @@ internal class OperatorInbox(
     fun enrolledOrders(): Set<String> = orders.keys.filterTo(mutableSetOf()) { "rating:$it" in state.processed }
 
     fun inboxReadSigner(url: String, recipient: String): SecureSigner? {
-        if (url != HOSTED_INBOX || recipient != operator || !encryptedStorage || chain != BitcoinNetwork.REGTEST) {
+        if (url != HOSTED_INBOX || recipient != operator || !encryptedStorage || !network || !localAgents) {
             return null
         }
         return SecureSigner(operator) { signHashSchnorr(it, key) }

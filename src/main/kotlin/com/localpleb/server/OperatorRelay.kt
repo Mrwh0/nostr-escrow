@@ -81,7 +81,8 @@ internal fun loadOperator(
         Json.decodeFromString<RehearsalCatalog>(Files.readString(Path.of(it)))
     } else null
     if (mode == "remote-inboxes") {
-        require(core.chain == BitcoinNetwork.REGTEST && catalog != null) { "Set LOCALPLEB_REGTEST_CATALOG" }
+        core.chain.requireSigning()
+        require(catalog != null) { "Set LOCALPLEB_${core.chain.id.uppercase()}_CATALOG" }
     }
     return OperatorInbox(key, directory.resolve(mailbox), mode != "isolated",
         localAgents = encrypted != null, settlement = core::settle, lookup = core::receipt, encrypted = encrypted,
