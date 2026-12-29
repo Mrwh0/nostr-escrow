@@ -62,20 +62,20 @@ private fun selectHosted(inboxes: RemoteInboxes) {
     selectRelayConfig(RelayConfig(local = false, publicUrls = inboxes.urls))
 }
 
-internal fun startCatalogBot(hosted: RemoteInboxes? = null) {
+internal fun startCombinedBot(hosted: RemoteInboxes? = null) {
     fun configured(name: String) = Path.of(requireNotNull(System.getenv(name)) { "Set $name" }).also {
         require(it.isAbsolute) { "$name must be an absolute path" }
     }
     val regHome = configured("LOCALPLEB_OPERATOR_HOME")
     val testHome = configured("LOCALPLEB_TESTNET3_HOME")
-    fun readCatalog(name: String) = Json.decodeFromString<RehearsalCatalog>(Files.readString(configured(name)))
     hosted?.let(::selectHosted)
-    val catalog = readCatalog(if (hosted == null) "LOCALPLEB_CATALOG" else "LOCALPLEB_REGTEST_CATALOG")
-    val testCatalog = if (hosted == null) null else readCatalog("LOCALPLEB_TESTNET3_CATALOG")
+    val rehearsal = if (hosted == null) {
+        Json.decodeFromString<RehearsalCatalog>(Files.readString(configured("LOCALPLEB_CATALOG")))
+    } else null
     val directory = stateDirectory(regHome)
     val core = localCore(directory)
     val testnet = TestnetMonitor()
-    withCatalogBot(regHome, testHome, catalog, core, testnet, testCatalog) { local, test ->
+    withCombinedBot(regHome, testHome, rehearsal, core, testnet) { local, test ->
         disputeConsole(listOf(local to core, test to testnet))
         embeddedServer(CIO, host = "127.0.0.1", port = BOT_PORT) {
             nostrWorkers(local, test, hosted)
@@ -84,20 +84,17 @@ internal fun startCatalogBot(hosted: RemoteInboxes? = null) {
             if (hosted == null || publishRatings) {
                 reputationWorker(local, directory.resolve("rating-orders.txt"), second = test, hosted = publishRatings)
             }
-            escrowRoutes(if (hosted == null) "local-catalog" else "remote-inboxes-catalog")
+            escrowRoutes(if (hosted == null) "local-catalog" else "remote-inboxes-marketplace")
             regtestRoutes(local, core)
         }.start(wait = true)
     }
 }
 
-internal fun withCatalogBot(
-    regHome: Path, testHome: Path, catalog: RehearsalCatalog, core: RegtestMonitor, testCore: TestnetMonitor,
-    hostedTestCatalog: RehearsalCatalog? = null,
+internal fun withCombinedBot(
+    regHome: Path, testHome: Path, rehearsal: RehearsalCatalog?, core: RegtestMonitor, testCore: TestnetMonitor,
     run: (OperatorInbox, OperatorInbox) -> Unit
 ) {
-    val mode = if (hostedTestCatalog == null) "local-relay" else "remote-inboxes"
-    val testCatalog = hostedTestCatalog ?: catalog
-    require(catalog.operator == testCatalog.operator) { "Both catalogs must select the same mediator" }
+    val mode = if (rehearsal == null) "remote-inboxes" else "local-relay"
     require(!Files.isSameFile(regHome, testHome)) { "Separate operator homes required" }
     require(Files.notExists(stateDirectory(testHome)) && Files.notExists(regHome.resolve("testnet3-bot")))
     val regtest = stateDirectory(regHome)
@@ -107,8 +104,9 @@ internal fun withCatalogBot(
     withOperatorLock(regtest) {
         withOperatorLock(testnet) {
             // Authenticate both identities before any chain lookup, replay or queued delivery.
-            val local = loadOperator(regtest, mode, core, regHome, catalog)
-            val test = loadOperator(testnet, mode, testCore, testHome, testCatalog)
+            val local = loadOperator(regtest, mode, core, regHome, rehearsal)
+            val test = loadOperator(testnet, mode, testCore, testHome, rehearsal)
+            require(local.operator == test.operator) { "Both mailboxes must use the same mediator" }
             core.checkNetwork()
             local.reconcile(core)
             test.reconcile(testCore)

@@ -7,13 +7,12 @@ cd "$root"
 case "$#:${1-}" in
     0:) worker=--regtest-bot ;;
     1:--with-testnet3)
-        worker=--catalog-bot
+        worker=--marketplace-bot
         : "${LOCALPLEB_TESTNET3_HOME:?Set the existing Testnet3 home}"
-        : "${LOCALPLEB_TESTNET3_CATALOG:?Set the approved Testnet3 catalog}"
-        test -r "$LOCALPLEB_TESTNET3_CATALOG" && test -r "$LOCALPLEB_TESTNET3_HOME/.env" &&
+        test -r "$LOCALPLEB_TESTNET3_HOME/.env" &&
             test -f "$LOCALPLEB_TESTNET3_HOME/testnet3-bot/secure-pg/operator.enc" &&
             test -f "$LOCALPLEB_TESTNET3_HOME/testnet3-bot/secure-pg/data/PG_VERSION" || {
-            echo "Missing Testnet3 catalog or initialized encrypted mailbox." >&2
+            echo "Missing initialized Testnet3 encrypted mailbox." >&2
             exit 1
         }
         ;;
@@ -27,12 +26,11 @@ if [ ! -L "$install" ] && [ ! -e "$install" ]; then
     install="$root/build/install/nostr-escrow"
 fi
 bot="$install/bin/nostr-escrow"
-export LOCALPLEB_REGTEST_CATALOG="${LOCALPLEB_REGTEST_CATALOG:-$LOCALPLEB_OPERATOR_HOME/catalog.json}"
 export LOCALPLEB_CORE_DATADIR="${LOCALPLEB_CORE_DATADIR:-$LOCALPLEB_OPERATOR_HOME/core}"
 export BITCOIN_BIN="${BITCOIN_BIN:-$LOCALPLEB_OPERATOR_HOME/bin}"
 pg="$LOCALPLEB_OPERATOR_HOME/regtest-bot/secure-pg"
 if [ -z "${LOCALPLEB_PUBLISH_RATINGS+x}" ] && [ -f "$LOCALPLEB_OPERATOR_HOME/regtest-bot/ratings-auto" ]; then
-    if [ "$worker" = --catalog-bot ]; then
+    if [ "$worker" = --marketplace-bot ]; then
         echo "Choose LOCALPLEB_PUBLISH_RATINGS=auto or 0 for both networks. The Regtest marker alone is insufficient." >&2
         exit 1
     fi
@@ -44,9 +42,9 @@ if screen -S escrow-bot -Q windows >/dev/null 2>&1; then
     exit 1
 fi
 test -x "$bot" && test -x "$BITCOIN_BIN/bitcoin-cli" && test -d "$LOCALPLEB_CORE_DATADIR/regtest" &&
-    test -r "$LOCALPLEB_REGTEST_CATALOG" && test -r "$LOCALPLEB_OPERATOR_HOME/.env" &&
+    test -r "$LOCALPLEB_OPERATOR_HOME/.env" &&
     test -f "$pg/operator.enc" && test -f "$pg/data/PG_VERSION" || {
-    echo "Check the active release or installDist, Core, the catalog and the existing encrypted operator home." >&2
+    echo "Check the active release or installDist, Core and the existing encrypted operator home." >&2
     exit 1
 }
 resume() (
@@ -55,11 +53,11 @@ resume() (
     python3 -B scripts/migrate_postgres.py --secure --verify
     "$bot" --check-localpleb-inbox --auth-reads
 )
-if [ "$worker" = --catalog-bot ]; then
+if [ "$worker" = --marketplace-bot ]; then
     "$bot" --check-testnet3-wallet
 fi
 resume regtest "$LOCALPLEB_OPERATOR_HOME"
-if [ "$worker" = --catalog-bot ]; then
+if [ "$worker" = --marketplace-bot ]; then
     resume testnet3 "$LOCALPLEB_TESTNET3_HOME"
 fi
 screen -dmS escrow-bot "$bot" "$worker" --localpleb-inbox --auth-reads

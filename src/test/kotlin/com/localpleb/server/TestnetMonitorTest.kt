@@ -102,7 +102,7 @@ class TestnetMonitorTest {
         val listing = EventFactory.createSignedEvent(seller.pub(), 30018,
             """{"id":"t","stall_id":"s","name":"Speaker","currency":"SAT","price":100000}"""
         ) { signHashSchnorr(it, seller) }
-        val catalog = RehearsalCatalog(buyer.pub(), seller.pub(), operator.pub(), listOf(listing))
+        val marketplace = Marketplace(operator.pub())
         val journal = object : NonceJournal {
             private val seeds = mutableMapOf<String, ByteArray>()
             override suspend fun insert(binding: String, seed: ByteArray) {
@@ -133,7 +133,7 @@ class TestnetMonitorTest {
         }
         fun restart() = OperatorInbox(operator, socket.resolve("unused"), true, true,
             monitor::settle, monitor::receipt, EncryptedOrders(socket, socket.resolve(".env"), chain),
-            catalog = catalog, chain = chain, automaticRatings = true, watch = monitor::watch)
+            admission = marketplace, chain = chain, automaticRatings = true, watch = monitor::watch)
         fixture("init", socket.toString(), operator.pub())
         try {
             var bot = restart()
@@ -144,12 +144,41 @@ class TestnetMonitorTest {
             val regOrder = journal.initiate(OrderRequest.create(buyer.pub(), operator.pub(), listing, true), true)
             assertTrue(regOrder.orderId != order.orderId)
             assertFails { send(buyer, regOrder.rumor) }
+            val dm = EventFactory.createUnsignedEvent(buyer.pub(), order.rumor.kind, "Private", {
+                p(buyer.pub()); p(seller.pub())
+            })
+            assertFailsWith<IllegalArgumentException> { send(buyer, dm) }
+            fun changed(body: String) = EventFactory.createUnsignedEvent(buyer.pub(), order.rumor.kind, body, {
+                order.rumor.tags.forEach { (name, value) -> raw(name, value) }
+            }, order.rumor.createdAt)
+            val invalid = listOf(
+                changed(order.rumor.content.replace(chain.genesis, "00".repeat(32))),
+                changed(order.rumor.content.replace("100000", "100001")),
+                changed(order.rumor.content.replace("testnet3", "mainnet"))
+            )
+            bot.replayHistory(invalid.map { wrapMessage(buyer, it, operator.pub()) })
+            assertTrue(bot.outbox().isEmpty() && bot.csvOrders().isEmpty())
+            val chat = EventFactory.createUnsignedEvent(buyer.pub(), order.rumor.kind, "Delivery terms", {
+                order.members.forEach { p(it) }
+                subject(listing.id)
+                raw("localpleb-trade-chat", "v2:${chain.id}:${order.orderId}")
+                raw("localpleb-listing-title", order.title)
+                raw("client-id", "1")
+            })
+            send(buyer, chat)
+            assertTrue(bot.csvOrders().isEmpty())
+            assertEquals(2, bot.outbox().size)
+            assertTrue("Gobot" in latest(seller).content)
+            bot.outbox().forEach { bot.acknowledge(it.id) }
+            bot = restart()
+            send(buyer, chat)
+            assertTrue(bot.outbox().isEmpty())
             val regSocket = Files.createTempDirectory("lep-reg-")
             fixture("init", regSocket.toString(), operator.pub(), network = BitcoinNetwork.REGTEST)
             try {
                 val core = RegtestMonitor(regSocket.resolve("unused-cli"), regSocket)
                 val local = OperatorInbox(operator, regSocket.resolve("unused"), true, true,
-                    core::settle, core::receipt, EncryptedOrders(regSocket, regSocket.resolve(".env")), catalog = catalog)
+                    core::settle, core::receipt, EncryptedOrders(regSocket, regSocket.resolve(".env")), admission = marketplace)
                 val desks = listOf(local to core, bot to monitor)
                 val history = listOf(order, regOrder).map { wrapMessage(buyer, it.rumor, operator.pub()) }
                 for ((inbox, _) in desks) inbox.replayHistory(history + history)

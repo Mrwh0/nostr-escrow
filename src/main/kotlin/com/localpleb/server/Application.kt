@@ -69,7 +69,7 @@ fun main(args: Array<String>) {
         dispatchRegtestV6(Path.of(args[1]), args[2].toInt(), discover = true)
     } else if (args.contentEquals(arrayOf("--catalog-bot", "--local-relay"))) {
         useLocalTestRelay()
-        startCatalogBot()
+        startCombinedBot()
     } else if (args.contentEquals(arrayOf("--testnet3-bot", "--local-relay"))) {
         useLocalTestRelay()
         startTestnet3Bot()
@@ -78,7 +78,7 @@ fun main(args: Array<String>) {
         when (args[0]) {
             "--regtest-bot" -> startRemoteRegtest(hosted)
             "--testnet3-bot" -> startTestnet3Bot(hosted)
-            "--catalog-bot" -> startCatalogBot(hosted)
+            "--marketplace-bot", "--catalog-bot" -> startCombinedBot(hosted)
             else -> error("Unknown hosted worker")
         }
     } else if (args.contentEquals(arrayOf("--regtest-bot", "--remote-inboxes"))) {
@@ -108,7 +108,7 @@ internal fun Application.escrowRoutes(mode: String = "preview-only") {
     val logger = log
     routing {
         get("/health") {
-            val status = if (mode == "local-catalog" || mode == "remote-inboxes-catalog")
+            val status = if (mode == "local-catalog" || mode == "remote-inboxes-marketplace")
                 """{"networks":["regtest","testnet3"],"mode":"$mode"}"""
                 else """{"network":"regtest","mode":"$mode"}"""
             call.respondText(status, ContentType.Application.Json)

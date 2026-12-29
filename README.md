@@ -19,6 +19,21 @@ Use JDK 21. In the separate `lep-protocol` checkout first run
 python3 -B scripts/test_encrypted_orders.py
 ```
 
+## Hosted marketplace
+
+Hosted Gobot accepts valid seller-last v6 requests from any two distinct
+traders. No seller registration, approved buyer, product list or activation
+date is required. This applies equally to Regtest and Testnet3. The network
+comes from the authenticated request, never the product name. LEP checks
+the original signed listing, amount, roles and terms. A listing author who
+funds must have signed that direction. A private DM or negotiation cannot
+create a contract. The mediator does not fetch products from a marketplace.
+
+On startup the authenticated inbox replays outstanding requests, including
+valid unexpired requests previously ignored by the rehearsal catalog.
+Existing order IDs keep their original terms and nonce. Only the offline
+rehearsals and explicit delivery fixture below use catalog files.
+
 ## Remote inboxes with disconnected Regtest
 
 Build and run Gobot from this checkout. For an existing hosted operator
@@ -33,7 +48,7 @@ curl -fsS http://127.0.0.1:8788/health
 
 The launcher uses `~/.local/share/nostr-escrow/hosted` by default, not
 the old standalone operator or a Gradle cache. It expects the existing
-encrypted operator home, `catalog.json`, `bin/bitcoin-cli` and `core/`
+encrypted operator home, `bin/bitcoin-cli` and `core/`
 (the parent of the running node's `regtest/`, or a link to that parent).
 Override those paths with the variables below. The launcher uses the
 operator home's `current/bin/nostr-escrow` when deployed. Only homes
@@ -58,13 +73,12 @@ set shared with the clients, for example:
 
 ```sh
 export LOCALPLEB_OPERATOR_HOME=/private/regtest-home
-export LOCALPLEB_REGTEST_CATALOG=/private/regtest-policy.json
 export LOCALPLEB_CORE_DATADIR=/private/regtest-core
 export BITCOIN_BIN=/path/to/bitcoin/bin
 build/install/nostr-escrow/bin/nostr-escrow --check-localpleb-inbox --auth-reads
 ```
 
-This one-shot check validates the disconnected chain, catalog identity,
+This one-shot check validates the disconnected chain, encrypted identity,
 encrypted mailbox and empty outbox, then authenticates a recipient read.
 It verifies the operator's current signed list or signs a preview in memory.
 It does not publish, process orders or start the settlement worker.
@@ -76,7 +90,9 @@ the stored event, skips an identical list and refuses a different one.
 It does not update other providers. Before starting the worker, the optional
 `--check-localpleb-delivery <wrap-id> --auth-reads` verifies a prearranged
 `LocalPleb delivery check` message in the newest 200 wraps from the
-configured buyer, with exactly the three catalog participants as `p` tags.
+configured buyer, with exactly the three fixture participants as `p` tags.
+Only this fixture check needs `LOCALPLEB_REGTEST_CATALOG` or
+`LOCALPLEB_TESTNET3_CATALOG`, depending on the selected mailbox.
 It prints only the verified rumor ID, not message contents, and never
 processes orders. After registration, start the worker:
 
@@ -155,23 +171,21 @@ database or nonce journal with a wallet backup.
 
 Complete [Testnet3 Core](#testnet3-core) first. For the **same** mediator operating both networks, use one hosted process
 instead of running two bots. Stop the previous worker before switching.
-Keep the existing Regtest home and set two additional absolute paths:
+Keep the existing Regtest home and set the absolute Testnet3 home:
 
 ```sh
 export LOCALPLEB_TESTNET3_HOME=/private/testnet3-home
-export LOCALPLEB_TESTNET3_CATALOG=/private/approved-testnet3-catalog.json
 export LOCALPLEB_PUBLISH_RATINGS=0
 sh scripts/start_gobot.sh --with-testnet3
 curl -fsS http://127.0.0.1:8788/health
 ```
 
 The launcher checks both existing stores and authenticated reads before
-starting `--catalog-bot --localpleb-inbox --auth-reads`. Verify the active
-release supports these flags. Health should report `remote-inboxes-catalog`
-and both chains. The default launcher remains Regtest-only. Both catalogs
-must name the same operator. Each chain checks its own exact signed listing
-IDs and participants. `genericRegtestSince` cannot authorize Testnet3.
-Do not reuse an old product ID in place of a newly signed listing event.
+starting `--marketplace-bot --localpleb-inbox --auth-reads`. Verify the active
+release supports these flags. Health should report `remote-inboxes-marketplace`
+and both chains. The default launcher remains Regtest-only. Both encrypted
+homes must hold the same mediator identity. Hosted catalog environment
+variables are ignored by the worker, including the old `--catalog-bot` alias.
 One NIP-42 reader handles history and live delivery; each mailbox validates
 the order network and keeps its own settlement monitor and pending copies.
 Do not switch a local mailbox to the hosted transport with pending replies.
@@ -193,7 +207,7 @@ are live Testnet3 obligations, keep a compatible monitor operating for them;
 Regtest-only mode cannot settle them. Do not publish single-chain scores
 over a combined issuer history.
 
-## One mediator for Regtest and Testnet3
+## Local rehearsal for Regtest and Testnet3
 
 LocalPleb's `scripts/start_local_escrow.sh` uses `--catalog-bot --local-relay`.
 The operator runs one process with one Nostr identity, one offline catalog,

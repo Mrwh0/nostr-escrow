@@ -93,35 +93,32 @@ internal class CombinedCatalog(
     }
 
     fun exercise(nak: String, hosted: Boolean = false) = mailbox(BitcoinNetwork.REGTEST, operator) { reg ->
+        val rehearsal = if (hosted) null else catalog
         assertFailsWith<IllegalArgumentException> {
-            withCatalogBot(reg, reg, catalog, core, explorer) { _, _ -> error("Shared home accepted") }
+            withCombinedBot(reg, reg, rehearsal, core, explorer) { _, _ -> error("Shared home accepted") }
         }
         mailbox(BitcoinNetwork.TESTNET3, seller) { wrong ->
             val offline = TestnetMonitor { _, _ -> error("Queried before checking the second identity") }
             assertFailsWith<IllegalArgumentException> {
-                withCatalogBot(reg, wrong, catalog, core, offline) { _, _ -> error("Wrong operator accepted") }
+                withCombinedBot(reg, wrong, rehearsal, core, offline) { _, _ -> error("Wrong operator accepted") }
             }
         }
         mailbox(BitcoinNetwork.TESTNET3, operator) { test ->
             val wrongChain = TestnetMonitor { _, _ -> BitcoinNetwork.TESTNET4.genesis }
             assertFailsWith<IllegalStateException> {
-                withCatalogBot(reg, test, catalog, core, wrongChain) { _, _ ->
+                withCombinedBot(reg, test, rehearsal, core, wrongChain) { _, _ ->
                     throw AssertionError("Started on the wrong network")
                 }
             }
-            assertFailsWith<IllegalArgumentException> {
-                withCatalogBot(reg, test, catalog, core, explorer, pinned.copy(operator = otherSeller.pub())) { _, _ ->
-                    error("Different catalog issuers accepted")
-                }
-            }
-            val testCatalog = if (hosted) pinned else null
-            withCatalogBot(reg, test, catalog, core, explorer, testCatalog) { local, publicTest ->
+            withCombinedBot(reg, test, rehearsal, core, explorer) { local, publicTest ->
                 for (inbox in listOf(local, publicTest)) {
                     assertNotNull(inbox.inboxReadSigner(HOSTED_INBOX, operator.pub()))
                     assertNull(inbox.inboxReadSigner("$HOSTED_INBOX/", operator.pub()))
                     assertNull(inbox.inboxReadSigner(HOSTED_INBOX, seller.pub()))
                 }
-                val wrong = runBlocking { journal.initiate(unlisted.draftFor(BitcoinNetwork.TESTNET3), true) }
+                val wrong = if (hosted) regOrder else runBlocking {
+                    journal.initiate(unlisted.draftFor(BitcoinNetwork.TESTNET3), true)
+                }
                 assertFailsWith<IllegalArgumentException> {
                     publicTest.accept(wrapMessage(buyer, wrong.rumor, operator.pub()))
                 }
@@ -140,7 +137,7 @@ internal class CombinedCatalog(
                 }
                 PrivateV6Relay(nak).use { exchange(local, publicTest, it, hosted) }
                 checkOrders(local, publicTest)
-                val mode = if (hosted) "remote-inboxes-catalog" else "local-catalog"
+                val mode = if (hosted) "remote-inboxes-marketplace" else "local-catalog"
                 testApplication {
                     application {
                         escrowRoutes(mode)
@@ -153,7 +150,7 @@ internal class CombinedCatalog(
                     assertEquals(HttpStatusCode.NotFound, client.get(quote(testOrder)).status)
                 }
             }
-            withCatalogBot(reg, test, pinned, core, explorer, testCatalog) { local, publicTest ->
+            withCombinedBot(reg, test, if (hosted) null else pinned, core, explorer) { local, publicTest ->
                 checkOrders(local, publicTest)
                 local.refresh(core)
                 val approvals = reg.resolve("regtest-bot/rating-orders.txt")
@@ -166,7 +163,40 @@ internal class CombinedCatalog(
                 publicTest.refresh(explorer)
                 assertEquals(emptyMap(), local.approvedRatings(both, approvals, publicTest))
             }
-            if (!hosted) checkAdmissionLimits(reg, test)
+            if (hosted) checkMarketplace(reg, test) else checkAdmissionLimits(reg, test)
+        }
+    }
+
+    private fun checkMarketplace(reg: Path, test: Path) {
+        val newcomer = generateRandomKeyPair().first
+        val product = EventFactory.createSignedEvent(newcomer.pub(), 30018,
+            """{"id":"new","stall_id":"other","name":"A new product","currency":"SAT","price":15000,"localpleb_direction":"BUY_WITH_BTC"}"""
+        ) { signHashSchnorr(it, newcomer) }
+        val fresh = listOf(BitcoinNetwork.REGTEST, BitcoinNetwork.TESTNET3).map {
+            val offer = OrderRequest.create(newcomer.pub(), operator.pub(), product, true, otherSeller.pub())
+            runBlocking { journal.initiate(offer.draftFor(it), true) }
+        }
+        val history = fresh.map { wrapMessage(newcomer, it.rumor, operator.pub()) }
+        // Each signed contract needs its own watch-only address on the simulated node.
+        val scripts = listOf(testOrder, fresh.last()).associate { it.contract().address to it.contract().scriptPubKey }
+        val monitor = TestnetMonitor { method, args ->
+            val script = if (method == "getaddressinfo") scripts.getValue(args.first()) else ""
+            WatchFixture(script).call(method, *args)
+        }
+        repeat(2) { restart ->
+            withCombinedBot(reg, test, null, core, monitor) { local, publicTest ->
+                for ((inbox, order) in listOf(local, publicTest).zip(fresh)) {
+                    val pending = inbox.outbox()
+                    inbox.replayHistory(history + history)
+                    assertEquals(order.initEventId, inbox.findOrder(order.orderId)?.initEventId)
+                    assertEquals(2, inbox.csvOrders().size)
+                    if (restart > 0) assertEquals(pending, inbox.outbox())
+                    val copy = inbox.outbox().single { it.tags.single()[1] == newcomer.pub() }
+                    val reply = order.readReply(assertNotNull(handleKind1059EventFull(copy, newcomer)))
+                    assertEquals(order.contract().address, reply.quote.address)
+                    assertEquals(15000L, reply.quote.amountSat)
+                }
+            }
         }
     }
 
@@ -178,13 +208,13 @@ internal class CombinedCatalog(
         }
         val first = request()
         val wrap = wrapMessage(initiator, first.rumor, operator.pub())
-        withCatalogBot(reg, test, pinned, core, explorer) { local, _ ->
+        withCombinedBot(reg, test, pinned, core, explorer) { local, _ ->
             assertFailsWith<IllegalArgumentException> { local.accept(wrap) }
         }
         val refused = runBlocking {
             journal.initiate(OrderRequest.create(initiator.pub(), operator.pub(), otherListing, true), true)
         }
-        withCatalogBot(reg, test, catalog, core, explorer) { local, _ ->
+        withCombinedBot(reg, test, catalog, core, explorer) { local, _ ->
             val bad = first.rumor
             val unknownChain = EventFactory.createUnsignedEvent(initiator.pub(), bad.kind,
                 bad.content.replace("regtest", "unknown"), {
@@ -200,7 +230,7 @@ internal class CombinedCatalog(
             repeat(29) { local.accept(wrapMessage(initiator, request().rumor, operator.pub())) }
             assertEquals(30, local.csvOrders().count { it.request.initiator == initiator.pub() })
         }
-        withCatalogBot(reg, test, catalog, core, explorer) { local, _ ->
+        withCombinedBot(reg, test, catalog, core, explorer) { local, _ ->
             val previous = local.outbox()
             local.accept(wrapMessage(initiator, refused.rumor, operator.pub()))
             val notice = local.outbox().drop(previous.size).single()
@@ -212,7 +242,7 @@ internal class CombinedCatalog(
             assertFalse(OrderRequest.isUpdate(text))
             assertNull(local.findOrder(refused.orderId))
         }
-        withCatalogBot(reg, test, catalog, core, explorer) { local, _ ->
+        withCombinedBot(reg, test, catalog, core, explorer) { local, _ ->
             val previous = local.outbox()
             local.accept(wrapMessage(initiator, refused.rumor, operator.pub()))
             assertEquals(previous, local.outbox())

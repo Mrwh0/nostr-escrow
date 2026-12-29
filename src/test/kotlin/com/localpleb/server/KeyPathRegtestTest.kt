@@ -562,7 +562,7 @@ class KeyPathRegtestTest {
         val catalog = RehearsalCatalog(order.initiator, seller.pub(), operator.pub(), listOf(listing))
         fun restart() = OperatorInbox(operator, data.resolve("unused.json"), network = true,
             localAgents = true, settlement = core::settle, lookup = core::receipt,
-            encrypted = EncryptedOrders(socket, socket.resolve(".env")), catalog = catalog)
+            encrypted = EncryptedOrders(socket, socket.resolve(".env")), admission = catalog)
         var bot = restart()
         val sent = mutableSetOf<String>()
         suspend fun update(): String {
@@ -800,7 +800,7 @@ class KeyPathRegtestTest {
         val mailbox = if (traderRefund == null) "mailbox.json" else "trader-$traderRefund.json"
         fun restart() = OperatorInbox(operator, data.resolve(mailbox), network = true,
             localAgents = true, settlement = core::settle, lookup = core::receipt,
-            encrypted = socket?.let { EncryptedOrders(it, it.resolve(".env")) }, catalog = catalog)
+            encrypted = socket?.let { EncryptedOrders(it, it.resolve(".env")) }, admission = catalog)
         var bot = restart()
         suspend fun send(key: PrivateKey, message: NostrEnvelope) {
             val wrap = wrapMessage(key, message, operator.pub())

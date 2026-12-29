@@ -39,9 +39,6 @@ internal fun hostedRegistration(publishFor: String?, checkWrap: String? = null) 
         "testnet3" -> BitcoinNetwork.TESTNET3
         else -> error("Unknown escrow chain")
     }
-    val policy = Path.of(requireNotNull(System.getenv("LOCALPLEB_${chain.id.uppercase()}_CATALOG")))
-    val catalog = Json.decodeFromString<RehearsalCatalog>(Files.readString(policy))
-    require(publishFor == null || publishFor == catalog.operator) { "Expected the configured operator public key" }
     val directory = if (chain == BitcoinNetwork.TESTNET3) {
         require(!Files.exists(stateDirectory(operatorHome)))
         operatorHome.resolve("testnet3-bot")
@@ -54,7 +51,7 @@ internal fun hostedRegistration(publishFor: String?, checkWrap: String? = null) 
             val inbox = OperatorInbox(key, directory.resolve("unused.json"), network = true,
                 localAgents = true, encrypted = store, recoveryOnly = true, chain = chain)
             val owner = inbox.operator
-            check(owner == catalog.operator)
+            require(publishFor == null || publishFor == owner) { "Expected the encrypted operator's public key" }
             inbox.checkRecovery()
             check(inbox.outbox().isEmpty()) { "Review pending deliveries before switching transport" }
             val client = HttpClient { followRedirects = false; install(WebSockets) }
@@ -69,6 +66,10 @@ internal fun hostedRegistration(publishFor: String?, checkWrap: String? = null) 
                     check(challenged) { "Expected NIP-42 recipient challenge" }
                     println("Authenticated recipient read complete: $owner at $HOSTED_INBOX")
                     if (checkWrap != null) {
+                        // Only the explicit three-party delivery fixture has predetermined peers.
+                        val policy = Path.of(requireNotNull(System.getenv("LOCALPLEB_${chain.id.uppercase()}_CATALOG")))
+                        val catalog = Json.decodeFromString<RehearsalCatalog>(Files.readString(policy))
+                        check(owner == catalog.operator)
                         val wrap = page.single { it.id == checkWrap }
                         val rumor = checkNotNull(handleKind1059EventFull(wrap, key))
                         val peers = setOf(catalog.buyer, catalog.seller, owner)

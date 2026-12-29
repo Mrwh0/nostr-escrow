@@ -174,7 +174,7 @@ internal class OperatorInbox(
     private val lookup: ((RegtestEscrow, Long) -> RegtestReceipt?)? = null,
     private val encrypted: EncryptedOrders? = null,
     private val recoveryOnly: Boolean = false,
-    private val catalog: RehearsalCatalog? = null,
+    private val admission: OrderAdmission? = null,
     private val chain: BitcoinNetwork = BitcoinNetwork.REGTEST,
     val automaticRatings: Boolean = false,
     private val watch: (OrderRequest) -> Unit = {}
@@ -221,10 +221,11 @@ internal class OperatorInbox(
     }
 
     init {
-        if (catalog != null) require(network && localAgents && catalog.operator == operator && !recoveryOnly)
+        if (admission != null) require(network && localAgents && admission.operator == operator && !recoveryOnly)
+        if (admission is Marketplace) require(encryptedStorage && settlement != null && lookup != null)
         chain.requireSigning()
         require(encrypted == null || encrypted.chain == chain)
-        if (chain != BitcoinNetwork.REGTEST) require(encryptedStorage && (catalog != null || recoveryOnly && settlement == null))
+        if (chain != BitcoinNetwork.REGTEST) require(encryptedStorage && (admission != null || recoveryOnly && settlement == null))
         require(state.operator == operator) { "Mailbox belongs to another operator" }
         check(byId.size == state.events.size && byId.keys.containsAll(state.pending))
         state.orders.forEach { (id, record) ->
@@ -237,11 +238,11 @@ internal class OperatorInbox(
             if (record.genericRegtest) check(encryptedStorage && chain == BitcoinNetwork.REGTEST && order.asyncV6)
             orders[id] = order
         }
-        if (encrypted != null && catalog != null) {
+        if (encrypted != null && admission != null) {
             for (wrap in state.events) {
                 if (wrap.tags.none { it.firstOrNull() == "p" && it.getOrNull(1) == operator }) continue
                 val message = handleKind1059EventFull(wrap, key) ?: continue
-                val thread = message.contextKey(chain, orders, catalog) ?: continue
+                val thread = message.contextKey(chain, orders, admission) ?: continue
                 context.getOrPut(thread) { mutableMapOf() }.putIfAbsent(message.id, ContextCopy(message.pubkey, wrap.id))
             }
         }
@@ -345,6 +346,9 @@ internal class OperatorInbox(
             throw IllegalArgumentException("Unknown network or missing order field", e)
         } catch (e: IndexOutOfBoundsException) {
             throw IllegalArgumentException("Incomplete order tags", e)
+        } catch (e: IllegalStateException) {
+            // Unsupported chains fail LEP's requireSigning check. Do not abort the rest of replay.
+            throw IllegalArgumentException("Unsupported order", e)
         }
         require(order.network == chain)
         // Rewrapping cannot admit a second initiation, even with a different timestamp or nonce.
@@ -357,9 +361,12 @@ internal class OperatorInbox(
         if (order.precommitted) {
             require(orders.values.none { it.keyReference == order.keyReference })
         }
-        val generic = catalog != null && !catalog.accepts(order)
-        if (generic) {
-            val policy = requireNotNull(catalog)
+        val policy = admission
+        val generic = policy is RehearsalCatalog && !policy.accepts(order)
+        if (policy is Marketplace) {
+            require(order.asyncV6 && policy.current(order))
+            if (!order.hasFundingDirection()) return decline(order, events, DeclineReason.FUNDING_DIRECTION_REQUIRED)
+        } else if (policy is RehearsalCatalog && generic) {
             require(policy.genericOpen(order)) { "Order outside the approved catalog" }
             require(encryptedStorage && settlement != null && lookup != null)
             if (!policy.genericTerms(order)) {
@@ -372,7 +379,7 @@ internal class OperatorInbox(
         // Never issue a payable quote until Core can track this approved contract.
         watch(order)
         val nonce = if (order.asyncV6) {
-            require(catalog != null && encryptedStorage && settlement != null && lookup != null)
+            require(admission != null && encryptedStorage && settlement != null && lookup != null)
             runBlocking { journal.prepareMediator(order) }
         } else null
         val initial = Record(wrap.id, 1, null, mediatorPubnonce = nonce, genericRegtest = generic)
@@ -401,9 +408,10 @@ internal class OperatorInbox(
             .enqueue(listOf(copy)))
     }
 
-    private fun authorized(order: OrderRequest, record: Record): Boolean {
-        val policy = catalog ?: return false
-        return if (record.genericRegtest) policy.genericTerms(order) else policy.accepts(order)
+    private fun authorized(order: OrderRequest, record: Record): Boolean = when (val policy = admission) {
+        is Marketplace -> order.asyncV6 && policy.current(order) && order.hasFundingDirection()
+        is RehearsalCatalog -> if (record.genericRegtest) policy.genericTerms(order) else policy.accepts(order)
+        null -> false
     }
 
     private fun Snapshot.enqueue(copies: List<NostrEnvelope>): Snapshot {
@@ -416,8 +424,8 @@ internal class OperatorInbox(
     )
 
     private fun keepContext(message: NostrEnvelope, events: List<NostrEnvelope>) {
-        if (!encryptedStorage || catalog == null || recoveryOnly) return
-        val thread = message.contextKey(chain, orders, catalog) ?: return
+        if (!encryptedStorage || admission == null || recoveryOnly) return
+        val thread = message.contextKey(chain, orders, admission) ?: return
         val messages = context[thread].orEmpty()
         if (message.id in messages || messages.values.count { it.author == message.pubkey } >= MAX_EVIDENCE) return
         if (messages.isEmpty() && context.size >= MAX_EVENTS) return

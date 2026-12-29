@@ -64,11 +64,10 @@ internal class SettlementBatch(
     private val listing = EventFactory.createSignedEvent(seller.pub(), 30018,
         """{"id":"batch","stall_id":"batch","name":"Tea","currency":"SAT","price":100000}"""
     ) { signHashSchnorr(it, seller) }
-    private val catalog = RehearsalCatalog(buyer.pub(), seller.pub(), operator.pub(), listOf(listing))
     private val approvals = socket.resolve("rating-orders.txt")
     private fun open(automatic: Boolean = false) =
         OperatorInbox(operator, socket.resolve("unused.json"), network = true, localAgents = true,
-            settlement = core::settle, lookup = core::receipt, catalog = catalog,
+            settlement = core::settle, lookup = core::receipt, admission = Marketplace(operator.pub()),
             encrypted = EncryptedOrders(socket, socket.resolve(".env")), automaticRatings = automatic)
     private val journal = object : NonceJournal {
         val seeds = ConcurrentHashMap<String, ByteArray>()
